@@ -1,0 +1,168 @@
+name: Build and Release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.platform }}-${{ matrix.arch }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            platform: windows
+            arch: x64
+            nsgo_target: windows_x64
+          - os: macos-15
+            platform: macos
+            arch: arm64
+            nsgo_target: macos_arm64
+
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+          cache-dependency-path: go.sum
+
+      - name: Download Go modules
+        run: go mod download
+
+      - name: Resolve version
+        run: |
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            version="${GITHUB_REF_NAME#v}"
+            if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.-]+)?$ ]]; then
+              echo "Invalid release tag: ${GITHUB_REF_NAME} (expected vX.Y.Z)" >&2
+              exit 1
+            fi
+            # The release tag is the version for both the app and its metadata.
+            sed -i.bak -E "s|^version:.*|version: ${version}|" nsgo.yaml
+            sed -i.bak -E "s|^const AppVersion = \".*\"|const AppVersion = \"${version}\"|" backend/version.go
+            rm -f nsgo.yaml.bak backend/version.go.bak
+          else
+            version="$(sed -n 's/^version:[[:space:]]*//p' nsgo.yaml | head -n 1 | tr -d '"[:space:]')"
+          fi
+          if [ -z "$version" ]; then
+            echo "Unable to resolve FoxShell version" >&2
+            exit 1
+          fi
+          echo "FOXSHELL_VERSION=$version" >> "$GITHUB_ENV"
+          echo "FoxShell version: $version"
+
+      - name: Check NSGo project
+        run: go tool nsgo check
+
+      - name: Build NSGo package
+        run: go tool nsgo build -target "${{ matrix.nsgo_target }}"
+
+      - name: Package Windows x64 portable zip
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          $version = $env:FOXSHELL_VERSION
+          $package = Join-Path 'dist' "foxshell-$version-windows_x64"
+          $releases = Join-Path 'dist' 'releases'
+          if (-not (Test-Path (Join-Path $package 'foxshell.exe'))) {
+            throw "Windows build output not found: $package"
+          }
+          New-Item -ItemType Directory -Path $releases -Force | Out-Null
+
+          # The EXE release asset is the NSGo setup installer.
+          $installer = Get-ChildItem -Path $releases -File -Filter 'foxshell-*-windows-*-setup.exe' |
+            Where-Object { $_.Name -eq "foxshell-$version-windows-amd64-setup.exe" -or $_.Name -eq "foxshell-$version-windows-x64-setup.exe" } |
+            Select-Object -First 1
+          if (-not $installer) {
+            throw "Windows setup installer was not produced under $releases"
+          }
+          $installerName = "FoxShell-$version-windows-x64-setup.exe"
+          Rename-Item -LiteralPath $installer.FullName -NewName $installerName
+          $oldChecksum = "$($installer.FullName).sha256"
+          if (Test-Path -LiteralPath $oldChecksum) {
+            Remove-Item -LiteralPath $oldChecksum -Force
+          }
+
+          # Portable zip: full NSGo package (EXE, runtime DLL and notices).
+          $zip = Join-Path $releases "FoxShell-$version-windows-x64-portable.zip"
+          Compress-Archive -Path (Join-Path $package '*') -DestinationPath $zip -CompressionLevel Optimal -Force
+          Get-ChildItem $releases | Format-Table Name, Length
+
+      - name: Prepare macOS arm64 DMG
+        if: matrix.platform == 'macos'
+        run: |
+          version="${FOXSHELL_VERSION}"
+          source="dist/releases/foxshell-${version}-macos-arm64.dmg"
+          target="dist/releases/FoxShell-${version}-macos-arm64.dmg"
+          if [ -f "$source" ]; then
+            mv "$source" "$target"
+          elif [ ! -f "$target" ]; then
+            echo "macOS DMG not found: $source" >&2
+            find dist -maxdepth 2 -print >&2
+            exit 1
+          fi
+          if [ -f "${source}.sha256" ]; then
+            rm -f "${source}.sha256"
+          fi
+          ls -lah dist/releases
+
+      - name: Show release files
+        run: |
+          if [ -d dist/releases ]; then ls -la dist/releases; fi
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-${{ matrix.platform }}-${{ matrix.arch }}
+          if-no-files-found: error
+          retention-days: 7
+          path: |
+            dist/releases/FoxShell-*.exe
+            dist/releases/FoxShell-*.zip
+            dist/releases/FoxShell-*.dmg
+
+  release:
+    name: Publish Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Show release files
+        run: ls -R release-assets
+
+      - name: Upload to Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release-assets/FoxShell-*.exe
+            release-assets/FoxShell-*.zip
+            release-assets/FoxShell-*.dmg
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

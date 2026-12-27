@@ -1,0 +1,388 @@
+package backend
+
+import (
+	"fmt"
+	"net"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/nsgo-dev/nsgo-tsx/pkg/tsx"
+	bterm "github.com/nsgo-dev/nsgo/base/terminal"
+	"github.com/nsgo-dev/nsgo/core"
+	uiterminal "github.com/nsgo-dev/nsgo/ui/terminal"
+)
+
+// Terminal is the Go component the app's tabs render: it opens an SSH
+// session to the given host with a password and shows the remote shell
+// using nsgo/ui/terminal. While the session is not connected yet (or
+// cannot connect) it draws a placeholder and, when the user must log in or
+// retry, raises OnReconnect so the TSX side can ask for a password.
+type Terminal struct {
+	Host     string
+	Port     int
+	Username string
+	Password string
+	// PrivateKey and KeyPassphrase enable public-key authentication: the
+	// private key file path and, when the key is encrypted, its passphrase.
+	PrivateKey    string
+	KeyPassphrase string
+	TestID        string
+	// TabID identifies the shell tab so the AI assistant can attach to this
+	// connection and run commands in its environment.
+	TabID string
+	// OnReconnect reports that the user asked to enter a password or sign in
+	// again ("password" for a missing password, "retry" after a failure).
+	OnReconnect func(reason string)
+	// OnReady reports that the SSH connection and terminal are ready.
+	OnReady func()
+	// OnDisconnected reports a shell exit while its tab is still mounted.
+	OnDisconnected func()
+	// OnSizeChange reports the terminal's live grid, in columns and rows,
+	// whenever the mounted view lays it out at a new size.
+	OnSizeChange func(cols, rows int)
+}
+
+type terminalSession struct {
+	mu       sync.Mutex
+	closed   bool
+	conn     *sshConn
+	term     *bterm.Terminal
+	aiKey    string
+	aiHandle *aiShellHandle
+}
+
+func (s *terminalSession) isClosed() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.closed
+}
+
+// attachConn stores c unless the component has already been disposed, in
+// which case c is closed and false is returned.
+func (s *terminalSession) attachConn(c *sshConn) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		_ = c.Close()
+		return false
+	}
+	s.conn = c
+	return true
+}
+
+func (s *terminalSession) attachTerm(t *bterm.Terminal) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		_ = t.Close()
+		return false
+	}
+	s.term = t
+	return true
+}
+
+// attachAIShell registers the connected SSH client for the AI assistant. If
+// the terminal was already disposed, the handle is unregistered immediately.
+func (s *terminalSession) attachAIShell(key string, conn *sshConn, host string, port int, username string) bool {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return false
+	}
+	s.aiKey = key
+	s.aiHandle = registerAIShell(key, conn, host, port, username)
+	s.mu.Unlock()
+	return true
+}
+
+func (s *terminalSession) getTerm() *bterm.Terminal {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.term
+}
+
+func (s *terminalSession) close() {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	s.closed = true
+	t, c := s.term, s.conn
+	aiKey, aiHandle := s.aiKey, s.aiHandle
+	s.mu.Unlock()
+	unregisterAIShell(aiKey, aiHandle)
+	if t != nil {
+		_ = t.Close()
+	}
+	if c != nil {
+		_ = c.Close()
+	}
+}
+
+const (
+	statusFont     = "Microsoft YaHei UI"
+	statusMonoFont = "Consolas"
+)
+
+func statusText(content string, size core.Points, color uint32) core.Text {
+	return core.Text{
+		Content: content,
+		Style: core.Style{
+			FontFamily: statusFont,
+			FontSize:   size,
+			Color:      core.RGB(color),
+			TextAlign:  core.TextAlignCenter,
+		},
+	}
+}
+
+func statusMonoText(content string, size core.Points, color uint32) core.Text {
+	return core.Text{
+		Content: content,
+		Style: core.Style{
+			FontFamily: statusMonoFont,
+			FontSize:   size,
+			Color:      core.RGB(color),
+			TextAlign:  core.TextAlignCenter,
+		},
+	}
+}
+
+// Render implements core.Node.
+func (t Terminal) Render(cx *core.Scope) core.Node {
+	port := t.Port
+	if port <= 0 {
+		port = 22
+	}
+	username := strings.TrimSpace(t.Username)
+	if username == "" {
+		username = "root"
+	}
+	host := strings.TrimSpace(t.Host)
+	endpoint := fmt.Sprintf("%s@%s", username, net.JoinHostPort(host, strconv.Itoa(port)))
+	label := strings.TrimSpace(t.TestID)
+	if label == "" {
+		label = "terminal"
+	}
+	tabKey := strings.TrimSpace(t.TabID)
+	if tabKey == "" {
+		tabKey = label
+	}
+	onReconnect := t.OnReconnect
+	onReady := t.OnReady
+	onSizeChange := t.OnSizeChange
+
+	initialStatus, initialMessage := "need-password", ""
+	switch {
+	case t.Password == "" && strings.TrimSpace(t.PrivateKey) == "":
+		// Wait for the user to provide credentials.
+	case host == "":
+		initialStatus, initialMessage = "error", "主机地址不能为空。"
+	default:
+		initialStatus = "connecting"
+	}
+
+	status := core.NewSignal(cx, initialStatus)
+	message := core.NewSignal(cx, initialMessage)
+	sess := &terminalSession{}
+	cx.Cleanup(sess.close)
+
+	if initialStatus == "connecting" {
+		password := t.Password
+		go func() {
+			conn, err := dialSSH(host, port, username, password, t.PrivateKey, t.KeyPassphrase, 15*time.Second)
+			if err != nil {
+				if sess.isClosed() {
+					return
+				}
+				cx.Post(func() {
+					if sess.isClosed() {
+						return
+					}
+					message.Set(describeSSHError(err))
+					status.Set("error")
+				})
+				return
+			}
+			if !sess.attachConn(conn) {
+				return
+			}
+			term, err := bterm.New(bterm.Options{Conn: conn})
+			if err != nil {
+				_ = conn.Close()
+				if sess.isClosed() {
+					return
+				}
+				cx.Post(func() {
+					if sess.isClosed() {
+						return
+					}
+					message.Set("终端初始化失败：" + err.Error())
+					status.Set("error")
+				})
+				return
+			}
+			if !sess.attachTerm(term) {
+				return
+			}
+			if !sess.attachAIShell(tabKey, conn, host, port, username) {
+				return
+			}
+			cx.Post(func() {
+				if sess.isClosed() {
+					return
+				}
+				status.Set("ready")
+				if onReady != nil {
+					onReady()
+				}
+			})
+			if t.OnDisconnected != nil {
+				<-term.Done()
+				if !sess.isClosed() {
+					cx.Post(func() {
+						if !sess.isClosed() {
+							t.OnDisconnected()
+						}
+					})
+				}
+			}
+		}()
+	}
+
+	statusView := func(cx *core.Scope, title, detail, action string) core.Node {
+		light := !cx.Env().Dark()
+		darkAccent, lightAccent := shellAccentPair()
+		bg := uint32(shellDarkBackground)
+		titleColor := uint32(0xe8eaec)
+		dimColor := uint32(0x7d8085)
+		accentHex := darkAccent
+		onAccent := uint32(0x0b1218)
+		if light {
+			bg = shellLightBackground
+			titleColor = shellLightForeground
+			dimColor = 0x737b86
+			accentHex = lightAccent
+			onAccent = 0xffffff
+		}
+		accent := shellThemeAccent(accentHex, parseHexColor(defaultShellAccentDark, 0x93a8d1))
+		accentHover := mixHex(accent, 0xffffff, 0.14)
+		if light {
+			accentHover = mixHex(accent, 0x000000, 0.1)
+		}
+		children := []core.Node{
+			statusMonoText(endpoint, 11.5, dimColor),
+			core.View{Style: core.Style{Height: core.Pt(14)}},
+			statusText(title, 17, titleColor),
+		}
+		if detail != "" {
+			children = append(children, core.View{Style: core.Style{Height: core.Pt(9)}},
+				statusText(detail, 12.5, dimColor))
+		}
+		if action != "" && onReconnect != nil {
+			children = append(children, core.View{
+				TestID: label + "-login",
+				OnPress: func(core.PressEvent) {
+					onReconnect("password")
+				},
+				Style: core.Style{
+					Margin:         core.Edges{Top: 22},
+					Padding:        core.Symmetric(8, 20),
+					CornerRadius:   8,
+					BorderWidth:    0,
+					Background:     core.RGB(accent),
+					Hover:          &core.Style{Background: core.RGB(accentHover)},
+					AlignItems:     core.AlignCenter,
+					JustifyContent: core.JustifyCenter,
+				},
+				Children: []core.Node{statusText(action, 13, onAccent)},
+			})
+		}
+		return core.View{
+			TestID: label + "-status",
+			Style: core.Style{
+				FlexGrow:       1,
+				Width:          core.Pct(100),
+				Height:         core.Pct(100),
+				Direction:      core.Column,
+				AlignItems:     core.AlignCenter,
+				JustifyContent: core.JustifyCenter,
+				Background:     core.RGB(bg),
+				Padding:        core.All(24),
+			},
+			Children: children,
+		}
+	}
+
+	// Accent changes only refresh the app-drawn placeholder below (its login
+	// buttons use the UI accent). The terminal view's own colours come from
+	// the accent-free light/dark schemes and do not change with the accent.
+	themeRev, unwatchTheme := watchShellTheme(cx)
+	cx.Cleanup(unwatchTheme)
+	schemeRev, unwatchScheme := watchShellScheme(cx)
+	cx.Cleanup(unwatchScheme)
+	return core.Dynamic(func(cx *core.Scope) core.Node {
+		_ = schemeRev.Get()
+		if status.Get() == "ready" {
+			term := sess.getTerm()
+			if term == nil {
+				return core.Dynamic(func(inner *core.Scope) core.Node {
+					return statusView(inner, "终端尚未就绪", "", "")
+				})
+			}
+			darkTheme, lightTheme := shellSchemePair()
+			return uiterminal.View{
+				Terminal:            term,
+				TestID:              label,
+				Label:               "SSH 终端",
+				AutoFocus:           true,
+				Font:                core.Font{Family: "Consolas", Size: core.Points(14.5)},
+				Theme:               lightTheme,
+				DarkTheme:           darkTheme,
+				Padding:             bterm.Padding{X: core.Points(8), Y: core.Points(6)},
+				AllowClipboardWrite: true,
+				OnSizeChange:        onSizeChange,
+				Style:               core.Style{FlexGrow: 1, Width: core.Pct(100), Height: core.Pct(100)},
+			}
+		}
+		// Placeholder states follow the appearance (light/dark) and accent live
+		// through the inner dynamic node, without subscribing the terminal view
+		// itself to appearance changes.
+		return core.Dynamic(func(inner *core.Scope) core.Node {
+			_ = themeRev.Get()
+			switch status.Get() {
+			case "connecting":
+				return statusView(inner, "正在连接 "+endpoint+" ...", "", "")
+			case "error":
+				return statusView(inner, message.Get(), "请检查主机、端口、用户名和密码后重试。", "重新登录")
+			default:
+				return statusView(inner, "需要密码才能登录此会话", "点击下方按钮输入密码。", "输入密码登录")
+			}
+		})
+	})
+}
+
+func init() {
+	tsx.Register("xshell", map[string]core.Node{"Terminal": Terminal{}}, tsx.Event("OnSizeChange", "cols", "rows"))
+	tsx.RegisterFunctions("xshell", map[string]any{
+		"setShellTheme":           setShellTheme,
+		"setTerminalAppearance":   setTerminalAppearance,
+		"relayoutTerminals":       relayoutTerminals,
+		"localPickTerminalScheme": localPickTerminalScheme,
+		"localReadTerminalScheme": localReadTerminalScheme,
+		"localSaveTerminalScheme": localSaveTerminalScheme,
+	})
+}
+
+// relayoutTerminals asks every mounted terminal to repaint in place with its
+// current frame. Hiding or showing the AI panel changes the terminal column's
+// width through layout alone: the terminal's canvas draw effect may not be
+// retriggered on the native incremental-damage path, leaving the grid, PTY
+// winsize and status-bar size stale. Bumping the scheme watcher's revision
+// forces a redraw without reconnecting SSH or changing any colours.
+func relayoutTerminals(_ *core.Scope) {
+	notifyShellSchemeWatchers()
+}

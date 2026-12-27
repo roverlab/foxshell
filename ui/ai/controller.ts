@@ -1,0 +1,1177 @@
+// The AI controller owns provider config, the visible conversation state and
+// the streaming/tool-call orchestration. Conversations are keyed by the saved
+// server session (not by a terminal tab): every tab of the same saved server
+// sees the same history, closing a tab keeps the history, and each launch
+// starts on a fresh blank conversation while older ones stay in the list.
+import { effect, signal, untracked } from "nsgo";
+import {
+  aiCancelChat,
+  aiChatStream,
+  aiClassifyCommand,
+  aiExecCommand,
+  aiGetEnv,
+  aiNewAgentSession,
+  aiPause,
+  aiStopCommand,
+  newUUID,
+  saveAIConfig,
+} from "xshell";
+import { toast } from "../toast";
+import {
+  blankConversation,
+  CONVERSATION_DEFAULT_TITLE,
+  emptyEnv,
+  errText,
+  loadStoredChats,
+  makeConversationTitle,
+  normalizeBlacklistEntries,
+  normalizeChatSelection,
+  normalizeEnv,
+  normalizeProvider,
+  persistableConversations,
+  persistChats,
+  readStoredAIConfig,
+  resolveChatSelection,
+  serializeConversation,
+  type AIChatMessageData,
+  type AIConfigData,
+  type AIConfirmRequest,
+  type AIController,
+  type AIConversation,
+  type AIEntry,
+  type AIMessageEntry,
+  type AIProviderData,
+  type AIShellEnvData,
+  type AIState,
+  type StoredConversation,
+} from "./model";
+
+export interface AIContext {
+  /** Saved server session that currently owns the AI panel, or "" for none. */
+  sessionId: () => string;
+  /** Active tab (or virtual saved-session browser) owning the visible chat. */
+  viewId: () => string;
+  /** Terminal tab able to execute commands for that saved server session. */
+  execTabId: (sessionId: string) => string;
+}
+
+interface ViewState {
+  sessionId: string;
+  activeId: string;
+}
+
+function rebuildMessages(entries: AIEntry[]): AIChatMessageData[] {
+  const out: AIChatMessageData[] = [];
+  for (const e of entries) {
+    if (e.kind !== "message") continue;
+    out.push({ role: e.role, content: e.content });
+  }
+  return out;
+}
+
+function restoredConversation(
+  stored: StoredConversation,
+  fallback: { providerId: string; model: string },
+): AIConversation {
+  const created = stored.createdAt || Date.now();
+  const c = blankConversation(
+    stored.id,
+    stored.agentSessionId || aiNewAgentSession(),
+    created,
+    fallback.providerId,
+    fallback.model,
+  );
+  // Conversations saved before per-conversation model binding adopt the
+  // default that was active when the app loaded, then keep it independent.
+  if (stored.chatProvider !== "" && stored.chatModel !== "") {
+    c.chatProvider = stored.chatProvider;
+    c.chatModel = stored.chatModel;
+  }
+  c.title = stored.title || CONVERSATION_DEFAULT_TITLE;
+  c.entries = stored.entries;
+  c.draft = stored.draft;
+  c.usage = stored.usage;
+  c.messages = stored.messages.length > 0 ? stored.messages : rebuildMessages(stored.entries);
+  c.createdAt = created;
+  c.updatedAt = stored.updatedAt || created;
+  return c;
+}
+
+export function createAIController(ctx: AIContext): AIController {
+  const stored = readStoredAIConfig();
+  const loadedChats = loadStoredChats();
+  const launchSelection = { providerId: stored.cfg.chatProvider, model: stored.cfg.chatModel };
+  const configSig = signal<AIConfigData>(stored.cfg);
+  const configErrorSig = signal(stored.error || loadedChats.error);
+  const panelOpenSig = signal(true);
+  const configOpenSig = signal(false);
+  const fullAccessSig = signal(false);
+  const confirmSig = signal<AIConfirmRequest | null>(null);
+  const chatsSig = signal<Record<string, AIConversation[]>>({});
+  // One unsent composer conversation per view. It lives only in memory: it is
+  // not shared, not listed in history and never written until it has a record.
+  const pendingSig = signal<Record<string, AIConversation>>({});
+  const viewsSig = signal<Record<string, ViewState>>({});
+  const envsSig = signal<Record<string, AIShellEnvData>>({});
+
+  let rawStore: Record<string, StoredConversation[]> = loadedChats.sessions;
+  let lastPersistError = "";
+  // Conversation id -> tab view that initiated its running turn. Used to keep
+  // a still-running conversation private to that tab and to cancel only its
+  // own work when the tab closes.
+  const turnOrigins = new Map<string, string>();
+
+  const confirmQueue: AIConfirmRequest[] = [];
+  const confirmResolvers: Record<string, (allow: boolean) => void> = {};
+
+  // ---- Conversation storage ------------------------------------------------
+
+  const ensureSessionChats = (sid: string): AIConversation[] => {
+    if (!sid) return [];
+    const all = chatsSig();
+    const existing = all[sid];
+    if (existing) return existing;
+    const saved = (rawStore[sid] ?? [])
+      .map((c) => restoredConversation(c, launchSelection))
+      .filter((c) => c.entries.length > 0)
+      .sort((a, b) => b.updatedAt - a.updatedAt);
+    chatsSig.set({ ...all, [sid]: saved });
+    return saved;
+  };
+
+  // Each tab view gets its own unsent blank composer in memory. Saved
+  // conversations from the session remain shared history unless another tab
+  // currently holds one.
+  const ensureView = (viewId: string, sid: string): AIConversation | null => {
+    if (!viewId || !sid) return null;
+    const views = viewsSig();
+    const existingView = views[viewId];
+    if (existingView && existingView.sessionId === sid) {
+      const pending = pendingSig()[viewId];
+      if (pending && pending.id === existingView.activeId) return pending;
+      return (chatsSig()[sid] ?? []).find((c) => c.id === existingView.activeId) ?? null;
+    }
+    ensureSessionChats(sid);
+    const cur = configSig();
+    const fresh = blankConversation(newUUID(), aiNewAgentSession(), Date.now(), cur.chatProvider, cur.chatModel);
+    pendingSig.set({ ...pendingSig(), [viewId]: fresh });
+    viewsSig.set({ ...views, [viewId]: { sessionId: sid, activeId: fresh.id } });
+    return fresh;
+  };
+
+  const persistNow = () => {
+    const next: Record<string, StoredConversation[]> = { ...rawStore };
+    const chats = chatsSig();
+    for (const sid of Object.keys(chats)) {
+      const list = persistableConversations(chats[sid]).map(serializeConversation);
+      if (list.length > 0) next[sid] = list;
+      else delete next[sid];
+    }
+    // Nothing has been created yet: do not touch the chats directory.
+    if (Object.keys(next).length === 0 && Object.keys(rawStore).length === 0) return;
+    rawStore = next;
+    try {
+      persistChats(next);
+      lastPersistError = "";
+    } catch (e) {
+      const msg = errText(e);
+      if (msg !== lastPersistError) {
+        lastPersistError = msg;
+        toast.show(`保存 AI 对话失败：${msg}`, "error");
+      }
+    }
+  };
+
+  const findConversation = (sid: string, cid: string): AIConversation | null => {
+    const list = chatsSig()[sid];
+    if (!list) return null;
+    return list.find((c) => c.id === cid) ?? null;
+  };
+
+  const patchConversation = (
+    sid: string,
+    cid: string,
+    fn: (c: AIConversation) => AIConversation,
+    save: boolean,
+  ): AIConversation | null => {
+    // Unsent composer conversations live in pendingSig. Editing the draft or
+    // model only changes that memory state; the first record promotes the
+    // conversation into shared history and persists it.
+    const pendingNow = pendingSig();
+    for (const viewId of Object.keys(pendingNow)) {
+      const pending = pendingNow[viewId];
+      if (pending.id !== cid) continue;
+      const updated = fn(pending);
+      if (updated === pending) return updated;
+      if (updated.entries.length === 0) {
+        pendingSig.set({ ...pendingNow, [viewId]: updated });
+        return updated;
+      }
+      const rest = { ...pendingNow };
+      delete rest[viewId];
+      pendingSig.set(rest);
+      const list = chatsSig()[sid] ?? [];
+      chatsSig.set({ ...chatsSig(), [sid]: [updated, ...list.filter((c) => c.id !== cid)] });
+      if (save) persistNow();
+      return updated;
+    }
+    const all = chatsSig();
+    const list = all[sid];
+    if (!list) return null;
+    const idx = list.findIndex((c) => c.id === cid);
+    if (idx < 0) return null;
+    const updated = fn(list[idx]);
+    if (updated === list[idx]) return updated;
+    const conversations = list.slice();
+    conversations[idx] = updated;
+    chatsSig.set({ ...all, [sid]: conversations });
+    if (save) persistNow();
+    return updated;
+  };
+
+  const patchEntry = (
+    sid: string,
+    cid: string,
+    entryId: string,
+    fn: (e: AIEntry) => AIEntry,
+    save: boolean,
+  ) => {
+    patchConversation(
+      sid,
+      cid,
+      (c) => ({ ...c, entries: c.entries.map((e) => (e.id === entryId ? fn(e) : e)) }),
+      save,
+    );
+  };
+
+  const activeConversation = (): AIConversation | null => {
+    const sid = ctx.sessionId();
+    const viewId = ctx.viewId();
+    if (!sid || !viewId) return null;
+    const view = viewsSig()[viewId];
+    if (!view || view.sessionId !== sid) return null;
+    const pending = pendingSig()[viewId];
+    if (pending && pending.id === view.activeId) return pending;
+    return (chatsSig()[sid] ?? []).find((c) => c.id === view.activeId) ?? null;
+  };
+
+  // History shared by all tabs of a saved session, minus conversations that
+  // are currently active in another tab or still running there. Only
+  // conversations with records exist here; blank composers stay in memory.
+  const visibleConversations = (viewId: string, sid: string, list?: AIConversation[]): AIConversation[] => {
+    const conversations = list ?? chatsSig()[sid] ?? [];
+    const views = viewsSig();
+    const out: AIConversation[] = [];
+    for (const c of conversations) {
+      if (c.entries.length === 0) continue;
+      let activeElsewhere = false;
+      for (const otherId of Object.keys(views)) {
+        if (otherId === viewId) continue;
+        const other = views[otherId];
+        if (other.sessionId === sid && other.activeId === c.id) {
+          activeElsewhere = true;
+          break;
+        }
+      }
+      if (activeElsewhere) continue;
+      if (c.busy && turnOrigins.get(c.id) !== viewId) continue;
+      out.push(c);
+    }
+    return out;
+  };
+
+  // ---- Environment ---------------------------------------------------------
+
+  const fetchEnv = async (tabId: string): Promise<AIShellEnvData> => {
+    let env: AIShellEnvData;
+    try {
+      env = normalizeEnv(await aiGetEnv(tabId));
+    } catch (e) {
+      env = { ...emptyEnv(), error: errText(e) };
+    }
+    envsSig.set({ ...envsSig(), [tabId]: env });
+    return env;
+  };
+
+  const activeTabId = (): string => {
+    const sid = ctx.sessionId();
+    return sid ? ctx.execTabId(sid) : "";
+  };
+
+  const refreshEnv = async (tabId?: string) => {
+    const id = tabId ?? activeTabId();
+    if (!id) return;
+    await fetchEnv(id);
+  };
+
+  // ---- Config --------------------------------------------------------------
+
+  const persistConfig = (next: AIConfigData) => {
+    configSig.set(next);
+    try {
+      saveAIConfig(next);
+      configErrorSig.set("");
+    } catch (e) {
+      configErrorSig.set(`保存本地 AI 配置失败：${errText(e)}`);
+    }
+  };
+
+  const saveConfig = (cfg: AIConfigData) => {
+    const providers = cfg.providers
+      .map((p) => normalizeProvider(p, newUUID()))
+      .filter((p) => p.name !== "" || p.baseURL !== "" || p.apiToken !== "" || p.models.length > 0);
+    const chat = normalizeChatSelection(providers, cfg.chatProvider, cfg.chatModel);
+    const rawSteps = Number(cfg.maxSteps);
+    persistConfig({
+      providers,
+      chatProvider: chat.providerId,
+      chatModel: chat.model,
+      maxSteps: Number.isFinite(rawSteps) && rawSteps >= 1 ? Math.min(1000, Math.round(rawSteps)) : 20,
+      devNullRedirectHazard: !!cfg.devNullRedirectHazard,
+      blacklist: normalizeBlacklistEntries(cfg.blacklist),
+    });
+    toast.show("AI 配置已保存");
+  };
+
+  const selectChatModel = (providerId: string, model: string) => {
+    const cur = configSig();
+    const chat = normalizeChatSelection(cur.providers, providerId, model);
+    if (chat.providerId !== providerId || chat.model !== model) return;
+    const sid = ctx.sessionId();
+    const active = activeConversation();
+    if (sid && active) {
+      // Apply the picker choice to the conversation being viewed and persist
+      // it there only. Other conversations keep their own bound model.
+      patchConversation(
+        sid,
+        active.id,
+        (c) => ({ ...c, chatProvider: chat.providerId, chatModel: chat.model }),
+        true,
+      );
+    }
+    // The last explicit choice becomes the default for newly created chats.
+    persistConfig({ ...cur, chatProvider: chat.providerId, chatModel: chat.model });
+  };
+
+  const openConfig = () => configOpenSig.set(true);
+  const closeConfig = () => configOpenSig.set(false);
+  const reloadConfig = () => {
+    const next = readStoredAIConfig();
+    configSig.set(next.cfg);
+    configErrorSig.set(next.error || loadedChats.error);
+  };
+
+  // ---- Confirmation queue --------------------------------------------------
+
+  const askConfirm = (req: AIConfirmRequest): Promise<boolean> =>
+    new Promise<boolean>((resolve) => {
+      confirmResolvers[req.entryId] = resolve;
+      if (!confirmSig()) confirmSig.set(req);
+      else confirmQueue.push(req);
+    });
+
+  const resolveConfirm = (allow: boolean) => {
+    const cur = confirmSig();
+    if (!cur) return;
+    const resolver = confirmResolvers[cur.entryId];
+    delete confirmResolvers[cur.entryId];
+    const next = confirmQueue.shift() ?? null;
+    confirmSig.set(next);
+    if (resolver) resolver(allow);
+  };
+
+  const cancelConfirms = (predicate: (req: AIConfirmRequest) => boolean) => {
+    for (let i = confirmQueue.length - 1; i >= 0; i -= 1) {
+      const req = confirmQueue[i];
+      if (!predicate(req)) continue;
+      confirmQueue.splice(i, 1);
+      const resolver = confirmResolvers[req.entryId];
+      delete confirmResolvers[req.entryId];
+      if (resolver) resolver(false);
+    }
+    let guard = 0;
+    for (;;) {
+      const cur = confirmSig();
+      if (!cur || !predicate(cur) || guard > 1000) break;
+      guard += 1;
+      resolveConfirm(false);
+    }
+  };
+
+  // ---- Conversation operations --------------------------------------------
+
+  const newConversation = () => {
+    const sid = ctx.sessionId();
+    const viewId = ctx.viewId();
+    if (!sid || !viewId) {
+      toast.show("请先选择或打开一个服务器连接", "info");
+      return;
+    }
+    ensureView(viewId, sid);
+    const active = activeConversation();
+    if (active && active.entries.length === 0) {
+      toast.show("当前已是新对话", "info");
+      return;
+    }
+    const id = newUUID();
+    const cur = configSig();
+    const fresh = blankConversation(id, aiNewAgentSession(), Date.now(), cur.chatProvider, cur.chatModel);
+    pendingSig.set({ ...pendingSig(), [viewId]: fresh });
+    viewsSig.set({ ...viewsSig(), [viewId]: { sessionId: sid, activeId: fresh.id } });
+    toast.show("已新建对话");
+  };
+
+  const switchConversation = (id: string) => {
+    const sid = ctx.sessionId();
+    const viewId = ctx.viewId();
+    if (!sid || !viewId) return;
+    ensureView(viewId, sid);
+    const view = viewsSig()[viewId];
+    if (!view || view.activeId === id) return;
+    // A conversation active in another tab (or still running there) is not
+    // offered as shared history and cannot be taken over.
+    if (!visibleConversations(viewId, sid).some((c) => c.id === id)) return;
+    viewsSig.set({ ...viewsSig(), [viewId]: { ...view, activeId: id } });
+  };
+
+  const stopConversationRuntime = (c: AIConversation) => {
+    if (c.execId) aiStopCommand(c.execId);
+    if (c.streamId) aiCancelChat(c.streamId);
+  };
+
+  const deleteConversation = (id: string) => {
+    const sid = ctx.sessionId();
+    const viewId = ctx.viewId();
+    if (!sid || !viewId) return;
+    ensureView(viewId, sid);
+    const view = viewsSig()[viewId];
+    const list = chatsSig()[sid] ?? [];
+    const visible = visibleConversations(viewId, sid, list);
+    if (!view || !visible.some((c) => c.id === id)) return;
+    if (visible.length <= 1) {
+      toast.show("至少保留一个对话", "info");
+      return;
+    }
+    const target = list.find((c) => c.id === id);
+    if (!target) return;
+    const visibleIndex = visible.findIndex((c) => c.id === id);
+    cancelConfirms((req) => req.sessionId === sid && req.conversationId === id);
+    stopConversationRuntime(target);
+    turnOrigins.delete(id);
+    const conversations = list.filter((c) => c.id !== id);
+    const remainingVisible = visible.filter((c) => c.id !== id);
+    const activeId =
+      view.activeId === id
+        ? remainingVisible[Math.min(Math.max(visibleIndex, 0), remainingVisible.length - 1)].id
+        : view.activeId;
+    chatsSig.set({ ...chatsSig(), [sid]: conversations });
+    viewsSig.set({ ...viewsSig(), [viewId]: { ...view, activeId } });
+    persistNow();
+    toast.show("已删除对话");
+  };
+
+  const toggleEntry = (entryId: string) => {
+    const sid = ctx.sessionId();
+    const active = activeConversation();
+    if (!sid || !active) return;
+    patchEntry(
+      sid,
+      active.id,
+      entryId,
+      (e) => (e.kind === "command" ? { ...e, expanded: !e.expanded } : e),
+      false,
+    );
+  };
+
+  const setInput = (value: string) => {
+    const sid = ctx.sessionId();
+    const active = activeConversation();
+    if (!sid || !active) return;
+    patchConversation(sid, active.id, (c) => ({ ...c, draft: value }), true);
+  };
+
+  // ---- Streaming turn ------------------------------------------------------
+
+  const appendMessage = (
+    sid: string,
+    cid: string,
+    role: "user" | "assistant",
+    content: string,
+    opts?: { error?: boolean; stopped?: boolean },
+    save = true,
+  ): string => {
+    const entry: AIMessageEntry = {
+      id: newUUID(),
+      kind: "message",
+      role,
+      content,
+      error: opts?.error,
+      stopped: opts?.stopped,
+    };
+    patchConversation(
+      sid,
+      cid,
+      (c) => ({ ...c, updatedAt: Date.now(), entries: [...c.entries, entry] }),
+      save,
+    );
+    return entry.id;
+  };
+
+  const turnCurrent = (sid: string, cid: string, tabId: string): boolean => {
+    const c = findConversation(sid, cid);
+    return !!c && c.busy && c.execTabId === tabId;
+  };
+
+  const runTurn = async (
+    sid: string,
+    cid: string,
+    tabId: string,
+    cfg: AIProviderData,
+    model: string,
+    msgs: AIChatMessageData[],
+    agentSessionId: string,
+  ) => {
+    const rawMax = Number(configSig().maxSteps);
+    const MAX_STEPS = Number.isFinite(rawMax) && rawMax >= 1 ? Math.min(1000, Math.round(rawMax)) : 20;
+    for (let step = 0; step < MAX_STEPS; step += 1) {
+      if (!turnCurrent(sid, cid, tabId)) return;
+      const env = await fetchEnv(tabId);
+      if (!turnCurrent(sid, cid, tabId)) return;
+
+      const streamId = `${tabId}#${newUUID()}`;
+      const assistantEntryId = newUUID();
+      let streamingContent = "";
+      patchConversation(
+        sid,
+        cid,
+        (c) => ({
+          ...c,
+          streamId,
+          phase: "AI 正在生成回复…",
+          updatedAt: Date.now(),
+          entries: [
+            ...c.entries,
+            { id: assistantEntryId, kind: "message", role: "assistant", content: "", streaming: true },
+          ],
+        }),
+        false,
+      );
+
+      // Smooth typewriter reveal: deltas accumulate into streamTarget while
+      // the visible text catches up one step per Go-timed pause.
+      let streamTarget = "";
+      let streamShown = 0;
+      let pumpRunning = false;
+      let revealStopped = false;
+      const revealWaiters: Array<() => void> = [];
+      const settleReveal = () => {
+        const waiters = revealWaiters.splice(0, revealWaiters.length);
+        for (const w of waiters) w();
+      };
+      const updateStreamEntry = () => {
+        const visible = streamTarget.slice(0, streamShown);
+        patchConversation(
+          sid,
+          cid,
+          (c) => {
+            if (c.streamId !== streamId) return c;
+            return {
+              ...c,
+              entries: c.entries.map((e) =>
+                e.id === assistantEntryId && e.kind === "message" ? { ...e, content: visible } : e,
+              ),
+            };
+          },
+          false,
+        );
+      };
+      const pumpReveal = async () => {
+        if (pumpRunning) return;
+        pumpRunning = true;
+        while (!revealStopped && streamShown < streamTarget.length) {
+          const remaining = streamTarget.length - streamShown;
+          const stepN = remaining > 300 ? Math.ceil(remaining / 30) : remaining > 60 ? 2 : 1;
+          streamShown = Math.min(streamTarget.length, streamShown + stepN);
+          updateStreamEntry();
+          if (streamShown < streamTarget.length) {
+            try {
+              await aiPause(20);
+            } catch (e) {
+              break;
+            }
+          }
+        }
+        pumpRunning = false;
+        if (!revealStopped && streamShown >= streamTarget.length) settleReveal();
+      };
+      const onDelta = (delta: string) => {
+        streamingContent += delta;
+        streamTarget += delta;
+        if (!pumpRunning && streamShown < streamTarget.length) void pumpReveal();
+      };
+      const finishReveal = () => {
+        revealStopped = true;
+        if (streamShown < streamTarget.length) {
+          streamShown = streamTarget.length;
+          updateStreamEntry();
+        }
+        settleReveal();
+      };
+      const waitReveal = async () => {
+        if (streamShown >= streamTarget.length && !pumpRunning) return;
+        if (!pumpRunning && streamShown < streamTarget.length) void pumpReveal();
+        await new Promise<void>((resolve) => {
+          if (streamShown >= streamTarget.length && !pumpRunning) {
+            resolve();
+            return;
+          }
+          revealWaiters.push(resolve);
+        });
+      };
+
+      let comp: {
+        content?: string;
+        toolCalls?: unknown[];
+        finishReason?: string;
+        usage?: {
+          promptTokens?: number;
+          completionTokens?: number;
+          cachedTokens?: number;
+          systemPromptTokens?: number;
+          toolDefinitionTokens?: number;
+          promptEstimated?: boolean;
+          completionEstimated?: boolean;
+        };
+      };
+      const streamStarted = Date.now();
+      try {
+        comp = await aiChatStream(streamId, agentSessionId, cfg, model, msgs, env, onDelta);
+      } catch (e) {
+        finishReveal();
+        const msg = errText(e);
+        const stopped = msg.indexOf("已停止") >= 0;
+        patchConversation(
+          sid,
+          cid,
+          (c) => ({
+            ...c,
+            busy: false,
+            phase: stopped ? "已停止" : "",
+            streamId: "",
+            updatedAt: Date.now(),
+            entries: c.entries.map((entry) => {
+              if (entry.id !== assistantEntryId || entry.kind !== "message") return entry;
+              if (stopped) {
+                return {
+                  ...entry,
+                  streaming: false,
+                  stopped: true,
+                  content: entry.content ? entry.content + "\n[已停止生成]" : "已停止生成",
+                };
+              }
+              return {
+                ...entry,
+                streaming: false,
+                error: true,
+                content: entry.content ? entry.content + "\n请求失败：" + msg : "请求失败：" + msg,
+              };
+            }),
+          }),
+          true,
+        );
+        return;
+      }
+
+      await waitReveal();
+      // A conversation closed or tab dropped mid-stream no longer owns this
+      // turn; its stopped state was already recorded.
+      if (!findConversation(sid, cid)) return;
+      const curAfterStream = findConversation(sid, cid);
+      if (curAfterStream && curAfterStream.streamId !== streamId) return;
+
+      const usage = comp.usage;
+      if (usage && ((usage.promptTokens ?? 0) > 0 || (usage.completionTokens ?? 0) > 0)) {
+        const secs = Math.max(0.5, (Date.now() - streamStarted) / 1000);
+        const prompt = usage.promptTokens ?? 0;
+        const completion = usage.completionTokens ?? 0;
+        const cached = usage.cachedTokens ?? 0;
+        const systemPrompt = usage.systemPromptTokens ?? 0;
+        const toolDefinitions = usage.toolDefinitionTokens ?? 0;
+        const promptEstimated = !!usage.promptEstimated;
+        const completionEstimated = !!usage.completionEstimated;
+        patchConversation(
+          sid,
+          cid,
+          (c) => ({
+            ...c,
+            usage: {
+              lastPrompt: prompt,
+              lastCompletion: completion,
+              lastCached: cached,
+              lastSystemPromptTokens: systemPrompt,
+              lastToolDefinitionTokens: toolDefinitions,
+              tokPerSec: completion > 0 ? Math.round(completion / secs) : 0,
+              totalPrompt: c.usage.totalPrompt + prompt,
+              totalCompletion: c.usage.totalCompletion + completion,
+              totalCached: c.usage.totalCached + cached,
+              totalSystemPromptTokens: c.usage.totalSystemPromptTokens + systemPrompt,
+              estimated: c.usage.estimated || promptEstimated || completionEstimated,
+            },
+          }),
+          false,
+        );
+      }
+      const content = String(comp.content ?? streamingContent);
+      const rawCalls = Array.isArray(comp.toolCalls) ? comp.toolCalls : [];
+      const calls: Array<{ id: string; name: string; arguments: string }> = [];
+      for (const item of rawCalls) {
+        const c = (item ?? {}) as Record<string, unknown>;
+        const name = String(c.name ?? "").trim();
+        if (!name) continue;
+        calls.push({ id: String(c.id ?? "").trim(), name, arguments: String(c.arguments ?? "") });
+      }
+      if (!findConversation(sid, cid)) return;
+
+      patchConversation(
+        sid,
+        cid,
+        (c) => ({
+          ...c,
+          streamId: "",
+          entries: c.entries
+            .filter((e) => !(e.id === assistantEntryId && e.kind === "message" && content === "" && calls.length > 0))
+            .map((e) =>
+              e.id === assistantEntryId && e.kind === "message"
+                ? { ...e, content: content || e.content, streaming: false }
+                : e,
+            ),
+        }),
+        false,
+      );
+
+      if (calls.length === 0) {
+        if (content === "") {
+          patchConversation(
+            sid,
+            cid,
+            (c) => ({
+              ...c,
+              busy: false,
+              phase: "",
+              updatedAt: Date.now(),
+              entries: c.entries.map((e) =>
+                e.id === assistantEntryId && e.kind === "message"
+                  ? { ...e, streaming: false, error: true, content: "AI 未返回任何内容，请检查模型配置后重试。" }
+                  : e,
+              ),
+            }),
+            true,
+          );
+          return;
+        }
+        msgs.push({ role: "assistant", content });
+        patchConversation(
+          sid,
+          cid,
+          (c) => ({
+            ...c,
+            busy: false,
+            phase: "",
+            updatedAt: Date.now(),
+            messages: msgs,
+          }),
+          true,
+        );
+        return;
+      }
+
+      msgs.push({ role: "assistant", content, toolCalls: calls });
+      patchConversation(sid, cid, (c) => ({ ...c, messages: msgs }), false);
+
+      let stopped = false;
+      for (let i = 0; i < calls.length; i += 1) {
+        const call = calls[i];
+        const callId = call.id || `call_${i + 1}`;
+        if (stopped) {
+          msgs.push({ role: "tool", toolCallId: callId, toolName: call.name, content: "命令已停止，未执行。" });
+          continue;
+        }
+        if (!turnCurrent(sid, cid, tabId)) return;
+        if (call.name !== "run_shell_command") {
+          appendMessage(sid, cid, "assistant", `AI 请求了不支持的工具：${call.name}`, { error: true });
+          msgs.push({ role: "tool", toolCallId: callId, toolName: call.name, content: `未知工具：${call.name}` });
+          continue;
+        }
+        let command = "";
+        let parseError = "";
+        try {
+          const args = JSON.parse(call.arguments || "{}") as Record<string, unknown>;
+          if (typeof args?.command === "string") command = args.command;
+          else parseError = "工具参数缺少 command 字段";
+        } catch (e) {
+          parseError = `工具参数不是有效的 JSON：${errText(e)}`;
+        }
+        if (parseError || command.trim() === "") {
+          const msg = parseError || "命令为空，未执行。";
+          appendMessage(sid, cid, "assistant", `AI 工具调用无效：${msg}`, { error: true });
+          msgs.push({ role: "tool", toolCallId: callId, toolName: call.name, content: `工具调用无效：${msg}` });
+          continue;
+        }
+
+        const full = fullAccessSig();
+        let reasons: string[] = [];
+        let needsConfirm = false;
+        if (!full) {
+          const risk = aiClassifyCommand(command);
+          reasons = Array.isArray(risk.reasons) ? risk.reasons.map((r) => String(r)) : [];
+          needsConfirm = !!risk.requiresConfirm;
+        }
+        const entryId = newUUID();
+        patchConversation(
+          sid,
+          cid,
+          (c) => ({
+            ...c,
+            phase: needsConfirm ? "等待用户确认危险命令…" : "正在执行命令…",
+            updatedAt: Date.now(),
+            entries: [
+              ...c.entries,
+              {
+                id: entryId,
+                kind: "command",
+                command,
+                status: needsConfirm ? "awaiting" : "running",
+                riskReasons: reasons,
+                output: "",
+                exitCode: -1,
+                expanded: false,
+              },
+            ],
+          }),
+          true,
+        );
+
+        if (needsConfirm) {
+          const allowed = await askConfirm({
+            tabId,
+            sessionId: sid,
+            conversationId: cid,
+            entryId,
+            command,
+            reasons,
+          });
+          if (!turnCurrent(sid, cid, tabId)) return;
+          if (!allowed) {
+            patchEntry(
+              sid,
+              cid,
+              entryId,
+              (e) => (e.kind === "command" ? { ...e, status: "denied", output: "用户拒绝执行该命令。" } : e),
+              true,
+            );
+            msgs.push({ role: "tool", toolCallId: callId, toolName: call.name, content: "用户拒绝执行该命令，未执行。" });
+            patchConversation(sid, cid, (c) => ({ ...c, phase: "AI 正在继续思考…" }), false);
+            continue;
+          }
+        }
+
+        const execId = `${tabId}#${newUUID()}`;
+        patchConversation(sid, cid, (c) => ({ ...c, execId, phase: "正在执行命令…" }), false);
+        patchEntry(sid, cid, entryId, (e) => (e.kind === "command" ? { ...e, status: "running" } : e), false);
+
+        let out = "";
+        let exitCode = -1;
+        let isStopped = false;
+        let newCwd = "";
+        try {
+          const r = await aiExecCommand(execId, tabId, command, needsConfirm || full);
+          out = String(r.output ?? "");
+          exitCode = Number(r.exitCode ?? 0);
+          isStopped = !!r.stopped;
+          newCwd = String(r.cwd ?? "");
+        } catch (e) {
+          out = errText(e);
+          exitCode = -1;
+        }
+        const curAfterExec = findConversation(sid, cid);
+        if (!curAfterExec) return;
+        // The terminal tab closing cleared the runtime ids and stopped the
+        // command; do not continue this tool round.
+        if (curAfterExec.execId !== execId) return;
+
+        if (isStopped) {
+          patchConversation(
+            sid,
+            cid,
+            (c) => ({
+              ...c,
+              execId: "",
+              phase: "命令已停止",
+              updatedAt: Date.now(),
+              entries: c.entries.map((e) =>
+                e.id === entryId && e.kind === "command"
+                  ? { ...e, status: "stopped", output: out, exitCode: -1, expanded: false }
+                  : e,
+              ),
+            }),
+            true,
+          );
+          msgs.push({
+            role: "tool",
+            toolCallId: callId,
+            toolName: call.name,
+            content: "命令已被用户停止。\n输出:\n" + (out || "(无输出)"),
+          });
+          stopped = true;
+          continue;
+        }
+
+        const ok = exitCode === 0;
+        if (newCwd) {
+          const envs = envsSig();
+          const prev = envs[tabId];
+          if (prev) envsSig.set({ ...envs, [tabId]: { ...prev, cwd: newCwd } });
+        }
+        patchConversation(
+          sid,
+          cid,
+          (c) => ({
+            ...c,
+            execId: "",
+            updatedAt: Date.now(),
+            messages: msgs,
+            entries: c.entries.map((e) =>
+              e.id === entryId && e.kind === "command"
+                ? { ...e, status: ok ? "done" : "failed", output: out, exitCode, expanded: false }
+                : e,
+            ),
+          }),
+          true,
+        );
+        msgs.push({
+          role: "tool",
+          toolCallId: callId,
+          toolName: call.name,
+          content: formatToolResult(command, out, exitCode, newCwd),
+        });
+      }
+
+      if (stopped) {
+        patchConversation(
+          sid,
+          cid,
+          (c) => ({ ...c, busy: false, phase: "已停止", updatedAt: Date.now() }),
+          true,
+        );
+        return;
+      }
+      patchConversation(sid, cid, (c) => ({ ...c, phase: "等待 AI 继续处理…" }), false);
+    }
+    if (findConversation(sid, cid)) {
+      appendMessage(sid, cid, "assistant", `已达到最大自动执行步数（${MAX_STEPS} 步），已停止继续调用命令。`, { error: true });
+      patchConversation(sid, cid, (c) => ({ ...c, busy: false, phase: "", updatedAt: Date.now() }), true);
+    }
+  };
+
+  const formatToolResult = (command: string, output: string, exitCode: number, cwd: string): string => {
+    const text = output && output.length > 0 ? output : "(无输出)";
+    return `命令: ${command}\n退出码: ${exitCode}\n当前工作目录: ${cwd || "(未知)"}\n输出:\n${text}`;
+  };
+
+  const send = async () => {
+    const sid = ctx.sessionId();
+    const viewId = ctx.viewId();
+    if (!sid || !viewId) return;
+    ensureView(viewId, sid);
+    const active = activeConversation();
+    if (!active) return;
+    const cid = active.id;
+    const text = active.draft.trim();
+    if (!text) return;
+    if (active.busy) return;
+    const tabId = ctx.execTabId(sid);
+    if (!tabId) return;
+
+    const title =
+      active.entries.length === 0 || active.title === CONVERSATION_DEFAULT_TITLE
+        ? makeConversationTitle(text)
+        : active.title;
+    const sel = resolveChatSelection(configSig(), active.chatProvider, active.chatModel);
+    if (!sel || !sel.provider.baseURL.trim()) {
+      const updated = patchConversation(
+        sid,
+        cid,
+        (c) => ({
+          ...c,
+          title,
+          draft: "",
+          updatedAt: Date.now(),
+          entries: [
+            ...c.entries,
+            { id: newUUID(), kind: "message", role: "user", content: text },
+            {
+              id: newUUID(),
+              kind: "message",
+              role: "assistant",
+              content: "请先在 AI 设置中配置供应商（Base URL）并在模型列表添加模型，然后在面板顶部选择要使用的模型。",
+              error: true,
+            },
+          ],
+        }),
+        true,
+      );
+      if (updated) configOpenSig.set(true);
+      return;
+    }
+
+    const msgs = active.messages.slice();
+    msgs.push({ role: "user", content: text });
+    let agentSessionId = active.agentSessionId;
+    if (!agentSessionId) {
+      agentSessionId = aiNewAgentSession();
+    }
+    patchConversation(
+      sid,
+      cid,
+      (c) => ({
+        ...c,
+        title,
+        draft: "",
+        messages: msgs,
+        agentSessionId,
+        busy: true,
+        phase: "正在准备请求…",
+        streamId: "",
+        execId: "",
+        execTabId: tabId,
+        updatedAt: Date.now(),
+            entries: [...c.entries, { id: newUUID(), kind: "message", role: "user", content: text }],
+      }),
+      true,
+    );
+    turnOrigins.set(cid, viewId);
+    await runTurn(sid, cid, tabId, sel.provider, sel.model, msgs, agentSessionId);
+  };
+
+  const stop = () => {
+    const active = activeConversation();
+    if (!active || !active.busy) return;
+    stopConversationRuntime(active);
+  };
+
+  const dropTab = (viewId: string) => {
+    if (!viewId) return;
+    const views = viewsSig();
+    const view = views[viewId];
+    if (!view) return;
+    cancelConfirms((req) => turnOrigins.get(req.conversationId) === viewId);
+    const sid = view.sessionId;
+    const all = chatsSig();
+    const list = all[sid] ?? [];
+    let changed = false;
+    let conversations = list.map((c) => {
+      if (!c.busy || turnOrigins.get(c.id) !== viewId) return c;
+      if (c.streamId) aiCancelChat(c.streamId);
+      if (c.execId) aiStopCommand(c.execId);
+      changed = true;
+      return {
+        ...c,
+        busy: false,
+        phase: "已停止",
+        streamId: "",
+        execId: "",
+        execTabId: "",
+        updatedAt: Date.now(),
+      };
+    });
+    // The view's unsent composer is dropped with it and never persisted.
+    const pending = pendingSig();
+    if (pending[viewId]) {
+      const rest = { ...pending };
+      delete rest[viewId];
+      pendingSig.set(rest);
+    }
+    const nextViews = { ...views };
+    delete nextViews[viewId];
+    viewsSig.set(nextViews);
+    if (changed) {
+      chatsSig.set({ ...all, [sid]: conversations });
+      persistNow();
+    }
+  };
+
+  // A virtual "browse:<session>" scope only exists while no tab of that saved
+  // session is active. Leaving it releases its claim like closing a tab would.
+  let currentViewId = "";
+  const activateView = () => {
+    const sid = ctx.sessionId();
+    const viewId = ctx.viewId();
+    if (currentViewId !== "" && currentViewId !== viewId && currentViewId.indexOf("browse:") === 0) {
+      dropTab(currentViewId);
+    }
+    currentViewId = viewId;
+    if (sid && viewId) ensureView(viewId, sid);
+    const connId = sid ? ctx.execTabId(sid) : "";
+    if (connId) void fetchEnv(connId);
+  };
+  const onTabActivated = (_tabId?: string) => {
+    activateView();
+  };
+
+  // Whenever the saved session or the viewing tab changes, allocate that
+  // view's fresh conversation and refresh the shared connection environment.
+  effect(() => {
+    const sid = ctx.sessionId();
+    const viewId = ctx.viewId();
+    if (!sid || !viewId) return;
+    untracked(() => activateView());
+  });
+
+  const activeState = (): AIState => {
+    const active = activeConversation();
+    const env = envsSig()[activeTabId()] ?? emptyEnv();
+    if (!active) {
+      return { ...blankConversation("", ""), env };
+    }
+    return { ...active, env };
+  };
+
+  return {
+    config: configSig,
+    configError: configErrorSig,
+    fullAccess: fullAccessSig,
+    toggleFullAccess: () => fullAccessSig.set(!fullAccessSig()),
+    panelOpen: panelOpenSig,
+    configOpen: configOpenSig,
+    confirm: confirmSig,
+    input: () => activeConversation()?.draft ?? "",
+    activeTabId,
+    sessionId: () => ctx.sessionId(),
+    entries: () => activeConversation()?.entries ?? [],
+    activeState,
+    activeConversationId: () => activeConversation()?.id ?? "",
+    conversations: () => {
+      const sid = ctx.sessionId();
+      const viewId = ctx.viewId();
+      if (!sid || !viewId) return [];
+      return visibleConversations(viewId, sid).sort((a, b) => b.updatedAt - a.updatedAt);
+    },
+    togglePanel: () => panelOpenSig.set(!panelOpenSig()),
+    openConfig,
+    closeConfig,
+    reloadConfig,
+    saveConfig,
+    selectChatModel,
+    setInput,
+    send,
+    stop,
+    resolveConfirm,
+    toggleEntry,
+    newConversation,
+    switchConversation,
+    deleteConversation,
+    onTabActivated,
+    dropTab,
+    refreshEnv,
+  };
+}

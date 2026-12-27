@@ -1,0 +1,681 @@
+package backend
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+func TestAIConfigRoundTripAndCorrupt(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "nested", "ai.json")
+
+	missing, err := loadAIConfigFrom(file)
+	if err != nil {
+		t.Fatalf("load missing: %v", err)
+	}
+	if len(missing.Providers) != 0 || missing.ChatProvider != "" || missing.ChatModel != "" {
+		t.Fatalf("load missing = %+v, want empty config", missing)
+	}
+	if missing.MaxSteps != DefaultAIMaxSteps {
+		t.Fatalf("missing MaxSteps = %d, want default %d", missing.MaxSteps, DefaultAIMaxSteps)
+	}
+	if !reflect.DeepEqual(missing.Blacklist, defaultAIBlacklist()) {
+		t.Fatalf("missing Blacklist = %v, want default blacklist", missing.Blacklist)
+	}
+	if missing.DevNullRedirectHazard {
+		t.Fatal("missing DevNullRedirectHazard = true, want false")
+	}
+
+	want := AIConfig{
+		ChatProvider:          "acme",
+		ChatModel:             "manual-model",
+		MaxSteps:              30,
+		DevNullRedirectHazard: true,
+		Blacklist:             []string{"docker*", "rm", "sudo"},
+		Providers: []AIProvider{
+			{
+				ID:       "acme",
+				Name:     "Acme",
+				BaseURL:  "https://api.acme.test/v1/",
+				APIToken: "tok-1",
+				Models: []AIModel{
+					{ID: "gpt-test", Name: "gpt-test"},
+					{ID: "manual-model", Name: "manual-model", Manual: true},
+				},
+			},
+			{
+				ID:       "local",
+				Name:     "Local",
+				BaseURL:  "http://127.0.0.1:11434/v1",
+				APIToken: "tok-2",
+				Models:   []AIModel{{ID: "llama", Name: "llama"}},
+			},
+		},
+	}
+	if err := saveAIConfigTo(file, want); err != nil {
+		t.Fatalf("save: %v", err)
+	}
+	got, err := loadAIConfigFrom(file)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	want.Providers[0].BaseURL = "https://api.acme.test/v1"
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("load = %+v, want %+v", got, want)
+	}
+
+	corrupt := filepath.Join(dir, "corrupt.json")
+	sealedBad, err := sealLocalData([]byte("{bad"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(corrupt, sealedBad, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadAIConfigFrom(corrupt); err == nil || !strings.Contains(err.Error(), "格式错误") {
+		t.Fatalf("load corrupt err = %v, want 格式错误", err)
+	}
+}
+
+func TestAIConfigChatSelectionFallback(t *testing.T) {
+	got := normalizeAIConfig(AIConfig{
+		ChatProvider: "p1",
+		ChatModel:    "missing",
+		Providers: []AIProvider{
+			{ID: "p1", Models: []AIModel{}},
+			{ID: "p2", Models: []AIModel{{ID: "m2", Name: "m2"}}},
+		},
+	})
+	if got.ChatProvider != "p2" || got.ChatModel != "m2" {
+		t.Fatalf("fallback chat selection = %q/%q, want p2/m2", got.ChatProvider, got.ChatModel)
+	}
+	none := normalizeAIConfig(AIConfig{ChatProvider: "p1", ChatModel: "m", Providers: []AIProvider{{ID: "p1"}}})
+	if none.ChatProvider != "" || none.ChatModel != "" {
+		t.Fatalf("empty models chat selection = %q/%q, want empty", none.ChatProvider, none.ChatModel)
+	}
+}
+
+func TestAIConfigEnvOverride(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "custom", "ai-config.json")
+	t.Setenv("FOXSHELL_AI_CONFIG_FILE", file)
+	const localID = "11111111-1111-4111-8111-111111111111"
+	const remoteID = "22222222-2222-4222-8222-222222222222"
+	cfg := AIConfig{
+		ChatProvider: remoteID,
+		ChatModel:    "remote-model",
+		MaxSteps:     50,
+		Blacklist:    []string{"rm", "watch*"},
+		Providers: []AIProvider{
+			{ID: localID, Name: "Local", BaseURL: "http://127.0.0.1:11434/v1", Models: []AIModel{{ID: "llama", Name: "llama"}}},
+			{ID: remoteID, Name: "Remote", BaseURL: "https://api.example/v1", APIToken: "t", Models: []AIModel{{ID: "m", Name: "m"}, {ID: "remote-model", Name: "remote-model"}}},
+		},
+	}
+	if err := saveAIConfig(cfg); err != nil {
+		t.Fatalf("saveAIConfig: %v", err)
+	}
+	if _, err := os.Stat(file); err != nil {
+		t.Fatalf("config file not written at override path: %v", err)
+	}
+	loaded, err := loadAIConfig()
+	if err != nil {
+		t.Fatalf("loadAIConfig: %v", err)
+	}
+	if !reflect.DeepEqual(loaded, cfg) {
+		t.Fatalf("loadAIConfig = %+v, want %+v", loaded, cfg)
+	}
+}
+
+func TestAIConfigNormalizeExecutionSettings(t *testing.T) {
+	got := normalizeAIConfig(AIConfig{
+		MaxSteps:  -5,
+		Blacklist: []string{" RM ", "rm", "Docker*", ""},
+	})
+	if got.MaxSteps != DefaultAIMaxSteps {
+		t.Fatalf("MaxSteps = %d, want %d", got.MaxSteps, DefaultAIMaxSteps)
+	}
+	if !reflect.DeepEqual(got.Blacklist, []string{"docker*", "rm"}) {
+		t.Fatalf("Blacklist = %v, want [docker* rm]", got.Blacklist)
+	}
+	empty := normalizeAIConfig(AIConfig{MaxSteps: 7, Blacklist: []string{}})
+	if empty.MaxSteps != 7 || len(empty.Blacklist) != 0 || empty.Blacklist == nil {
+		t.Fatalf("explicit empty blacklist = %+v", empty)
+	}
+}
+
+func TestClassifyCommandRiskOptions(t *testing.T) {
+	strict := AICommandRiskOptions{Blacklist: defaultAIBlacklist(), DevNullRedirectHazard: true}
+	if r := classifyCommandRiskWith("ls 2>/dev/null", strict); !r.RequiresConfirm {
+		t.Fatalf("strict devnull risk = %+v, want confirm", r)
+	}
+	relaxed := AICommandRiskOptions{Blacklist: defaultAIBlacklist(), DevNullRedirectHazard: false}
+	if r := classifyCommandRiskWith("ls 2>/dev/null", relaxed); r.RequiresConfirm {
+		t.Fatalf("relaxed devnull risk = %+v, want safe", r)
+	}
+	withCustom := AICommandRiskOptions{Blacklist: []string{"docker*", "echo"}}
+	for _, cmd := range []string{"docker ps", "docker system df", "echo hi"} {
+		if r := classifyCommandRiskWith(cmd, withCustom); !r.RequiresConfirm {
+			t.Fatalf("blacklist classify(%q) = %+v, want confirm", cmd, r)
+		}
+	}
+	if r := classifyCommandRiskWith("ls -la", withCustom); r.RequiresConfirm {
+		t.Fatalf("blacklist classify(ls) = %+v, want safe", r)
+	}
+}
+
+func TestClassifyCommandRisk(t *testing.T) {
+	safe := []string{
+		"ls -la /tmp",
+		"pwd",
+		"cd /var/log && ls",
+		"cat /etc/os-release | grep NAME",
+		"git status",
+		"git log --oneline -5",
+		"echo 'rm -rf /'",
+		"df -h",
+		"find /tmp -name '*.log'",
+		"curl -s https://example.com",
+		"docker ps",
+		"systemctl status nginx",
+		"sed -n '1,5p' /etc/passwd",
+		"ip addr show",
+		"tar -tf archive.tar",
+		"unzip -l archive.zip",
+		"ifconfig -a",
+		"ls # rm -rf /",
+		"echo hi && ls",
+		"printf '%s\\n' hi",
+		"hostname",
+		"du -shx /root/.[!.1* 2>/dev/null",
+		"du -shx /root/.[!.1* 2>/dev/null 2>/dev/null",
+		"du -shx /root 2>/dev/null; df -h 2>/dev/null",
+		"docker system df 2>/dev/null 2>/dev/null",
+		"ls /not-exist 2>/dev/null | grep x 2>/dev/null",
+		"echo hi > /dev/null 2> /dev/null",
+		"echo hi &>/dev/null",
+		"docker system info",
+		"echo hi 2>/dev/null",
+		"ls >/dev/null",
+		"ls &>/dev/null",
+		"cat /dev/null 2>/dev/null",
+	}
+	for _, cmd := range safe {
+		risk := classifyCommandRisk(cmd)
+		if risk.RequiresConfirm || risk.Level != "safe" {
+			t.Errorf("classify(%q) = %+v, want safe", cmd, risk)
+		}
+	}
+
+	confirm := []string{
+		"rm -rf /tmp/x",
+		"rm file.txt",
+		"mv a b",
+		"cp a b",
+		"echo hi > /tmp/out",
+		"echo hi >> /tmp/out",
+		"sed -i 's/a/b/' file",
+		"chmod -R 777 /",
+		"chown -R root:root /",
+		"find /tmp -name '*.log' -delete",
+		"find . -exec rm {} \\;",
+		"unknowncmd --flag",
+		"ls; rm x",
+		"ls & sleep 1",
+		"curl -X POST https://example.com",
+		"curl -o out.html https://example.com",
+		"sudo ls",
+		"bash -c 'ls'",
+		"echo $(rm -rf /)",
+		"echo `ls`",
+		"git branch -D feature",
+		"git push origin main",
+		"git commit -m x",
+		"git config user.name bob",
+		"tar -xf a.tar",
+		"unzip a.zip",
+		"ip link set eth0 down",
+		"ifconfig eth0 up",
+		"env rm -rf x",
+		"apt-get install vim",
+		"kill -9 1",
+		"systemctl restart nginx",
+		"docker run --rm alpine sh",
+		"awk 'BEGIN { system(\"id\") }'",
+		"rm -rf /tmp/x 2>/dev/null",
+		"echo hi >/tmp/out 2>/dev/null",
+		"docker system prune -af",
+		"docker rm -f web",
+		"wget https://example.com/file",
+		"dd if=/dev/zero of=/dev/sda",
+		"python3 -c 'print(1)'",
+		"echo hi\nrm -rf /",
+		"",
+	}
+	for _, cmd := range confirm {
+		risk := classifyCommandRisk(cmd)
+		if !risk.RequiresConfirm || risk.Level != "confirm" {
+			t.Errorf("classify(%q) = %+v, want confirm", cmd, risk)
+		}
+		if strings.TrimSpace(cmd) != "" && len(risk.Reasons) == 0 {
+			t.Errorf("classify(%q) confirm without reasons", cmd)
+		}
+	}
+}
+
+func TestAIProbeModelsAndConnection(t *testing.T) {
+	var gotPath, gotAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		gotAuth = r.Header.Get("Authorization")
+		if r.Header.Get("Authorization") != "Bearer tok-good" {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":{"message":"bad key"}}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"object":"list","data":[{"id":"z-model"},{"id":"a-model"},{"id":"a-model"}]}`))
+	}))
+	defer srv.Close()
+
+	models, err := aiProbeModels(context.Background(), srv.URL+"/v1/", "tok-good")
+	if err != nil {
+		t.Fatalf("aiProbeModels: %v", err)
+	}
+	if gotPath != "/v1/models" {
+		t.Fatalf("path = %q, want /v1/models", gotPath)
+	}
+	if gotAuth != "Bearer tok-good" {
+		t.Fatalf("authorization = %q", gotAuth)
+	}
+	if len(models) != 2 || models[0].ID != "a-model" || models[1].ID != "z-model" {
+		t.Fatalf("models = %+v, want sorted a-model,z-model", models)
+	}
+	if models[0].Manual {
+		t.Fatalf("probed model marked manual: %+v", models[0])
+	}
+
+	msg, err := aiTestConnection(context.Background(), srv.URL+"/v1", "tok-good")
+	if err != nil {
+		t.Fatalf("aiTestConnection: %v", err)
+	}
+	if !strings.Contains(msg, "连接成功") || !strings.Contains(msg, "2") {
+		t.Fatalf("test connection message = %q", msg)
+	}
+
+	if _, err := aiProbeModels(context.Background(), srv.URL+"/v1", "tok-bad"); err == nil ||
+		!strings.Contains(err.Error(), "认证失败") || !strings.Contains(err.Error(), "bad key") {
+		t.Fatalf("bad token err = %v, want auth error with message", err)
+	}
+
+	if _, err := aiProbeModels(context.Background(), "", "tok"); err == nil || !strings.Contains(err.Error(), "Base URL") {
+		t.Fatalf("empty base err = %v", err)
+	}
+}
+
+func TestAIProbeModelsEmptyList(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[]}`))
+	}))
+	defer srv.Close()
+	msg, err := aiTestConnection(context.Background(), srv.URL, "")
+	if err != nil {
+		t.Fatalf("aiTestConnection: %v", err)
+	}
+	if !strings.Contains(msg, "手动添加") {
+		t.Fatalf("empty models message = %q", msg)
+	}
+}
+
+func sseChunk(w http.ResponseWriter, v any) {
+	data, _ := json.Marshal(v)
+	_, _ = fmt.Fprintf(w, "data: %s\n\n", data)
+}
+
+func TestAIStreamingChatWithToolCalls(t *testing.T) {
+	var reqBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer tok-stream" {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":{"message":"bad token"}}`))
+			return
+		}
+		_ = json.NewDecoder(r.Body).Decode(&reqBody)
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+		sseChunk(w, map[string]any{"choices": []map[string]any{{"delta": map[string]any{"content": "你好"}}}})
+		if flusher != nil {
+			flusher.Flush()
+		}
+		sseChunk(w, map[string]any{"choices": []map[string]any{{"delta": map[string]any{"content": "，世界"}}}})
+		sseChunk(w, map[string]any{"choices": []map[string]any{{"delta": map[string]any{"tool_calls": []map[string]any{{
+			"index": 0, "id": "call_1", "type": "function",
+			"function": map[string]any{"name": "run_shell_command", "arguments": `{"comm`},
+		}}}}}})
+		sseChunk(w, map[string]any{"choices": []map[string]any{{"delta": map[string]any{"tool_calls": []map[string]any{{
+			"index":    0,
+			"function": map[string]any{"arguments": `and":"ls"}`},
+		}}}, "finish_reason": "tool_calls"}}})
+		sseChunk(w, map[string]any{"choices": []map[string]any{}, "usage": map[string]any{
+			"prompt_tokens": 120, "completion_tokens": 34,
+			"prompt_tokens_details": map[string]any{"cached_tokens": 96},
+		}})
+		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	cfg := AIProvider{BaseURL: srv.URL + "/v1", APIToken: "tok-stream"}
+	env := AIShellEnv{Connected: true, Host: "10.0.0.5", Port: 2222, Username: "tester", OS: "Linux", Shell: "/bin/bash", Cwd: "/home/tester"}
+	var deltas []string
+	comp, err := aiChatStream(context.Background(), "stream-1", NewAgentSession().ID, cfg, "gpt-test", []AIChatMessage{{Role: "user", Content: "看看目录"}}, env, func(d string) {
+		deltas = append(deltas, d)
+	})
+	if err != nil {
+		t.Fatalf("aiChatStream: %v", err)
+	}
+	if !reflect.DeepEqual(deltas, []string{"你好", "，世界"}) {
+		t.Fatalf("deltas = %v", deltas)
+	}
+	if comp.Content != "你好，世界" {
+		t.Fatalf("content = %q", comp.Content)
+	}
+	if comp.FinishReason != "tool_calls" {
+		t.Fatalf("finishReason = %q", comp.FinishReason)
+	}
+	if comp.Usage.PromptTokens != 120 || comp.Usage.CompletionTokens != 34 || comp.Usage.CachedTokens != 96 {
+		t.Fatalf("usage = %+v", comp.Usage)
+	}
+	if comp.Usage.SystemPromptTokens != estimateAITextTokens(buildAISystemPrompt(env)) || comp.Usage.SystemPromptTokens <= 0 {
+		t.Fatalf("system prompt usage = %+v", comp.Usage)
+	}
+	if comp.Usage.ToolDefinitionTokens <= 0 {
+		t.Fatalf("tool definition usage = %+v", comp.Usage)
+	}
+	if comp.Usage.PromptEstimated || comp.Usage.CompletionEstimated {
+		t.Fatalf("provider-reported usage was marked estimated: %+v", comp.Usage)
+	}
+	if len(comp.ToolCalls) != 1 {
+		t.Fatalf("toolCalls = %+v", comp.ToolCalls)
+	}
+	call := comp.ToolCalls[0]
+	if call.Id != "call_1" || call.Name != "run_shell_command" || call.Arguments != `{"command":"ls"}` {
+		t.Fatalf("toolCall = %+v", call)
+	}
+
+	if reqBody["model"] != "gpt-test" || reqBody["stream"] != true {
+		t.Fatalf("request model/stream = %v / %v", reqBody["model"], reqBody["stream"])
+	}
+	so, _ := reqBody["stream_options"].(map[string]any)
+	if so == nil || so["include_usage"] != true {
+		t.Fatalf("stream_options = %v", reqBody["stream_options"])
+	}
+	tools, _ := reqBody["tools"].([]any)
+	if len(tools) != 1 {
+		t.Fatalf("tools = %v", reqBody["tools"])
+	}
+	msgs, _ := reqBody["messages"].([]any)
+	if len(msgs) != 2 {
+		t.Fatalf("messages len = %d", len(msgs))
+	}
+	sys, _ := msgs[0].(map[string]any)
+	sysContent, _ := sys["content"].(string)
+	for _, want := range []string{"10.0.0.5", "Linux", "/bin/bash", "/home/tester", "tester"} {
+		if !strings.Contains(sysContent, want) {
+			t.Errorf("system prompt missing %q: %s", want, sysContent)
+		}
+	}
+}
+
+func TestAIStreamingErrorsAndCancel(t *testing.T) {
+	// HTTP error surfaces the provider message.
+	unauth := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"error":{"message":"invalid api key"}}`))
+	}))
+	defer unauth.Close()
+	cfg := AIProvider{BaseURL: unauth.URL + "/v1", APIToken: "bad"}
+	_, err := aiChatStream(context.Background(), "s-err", NewAgentSession().ID, cfg, "m", []AIChatMessage{{Role: "user", Content: "hi"}}, AIShellEnv{}, nil)
+	if err == nil || !strings.Contains(err.Error(), "认证失败") || !strings.Contains(err.Error(), "invalid api key") {
+		t.Fatalf("auth err = %v", err)
+	}
+
+	// Missing configuration.
+	if _, err := aiChatStream(context.Background(), "s-cfg", NewAgentSession().ID, AIProvider{}, "", nil, AIShellEnv{}, nil); err == nil || !strings.Contains(err.Error(), "Base URL") {
+		t.Fatalf("missing base err = %v", err)
+	}
+	if _, err := aiChatStream(context.Background(), "s-cfg2", NewAgentSession().ID, AIProvider{BaseURL: "http://x"}, "", nil, AIShellEnv{}, nil); err == nil || !strings.Contains(err.Error(), "模型") {
+		t.Fatalf("missing model err = %v", err)
+	}
+
+	// Non-stream JSON responses are accepted as a fallback.
+	nonstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"非流式回复","tool_calls":[{"id":"c1","type":"function","function":{"name":"run_shell_command","arguments":"{\"command\":\"pwd\"}"}}]},"finish_reason":"tool_calls"}]}`))
+	}))
+	defer nonstream.Close()
+	var fallbackDelta string
+	comp, err := aiChatStream(context.Background(), "s-fallback", NewAgentSession().ID, AIProvider{BaseURL: nonstream.URL}, "m", []AIChatMessage{{Role: "user", Content: "hi"}}, AIShellEnv{}, func(d string) {
+		fallbackDelta += d
+	})
+	if err != nil {
+		t.Fatalf("non-stream fallback: %v", err)
+	}
+	if fallbackDelta != "非流式回复" || comp.Content != "非流式回复" || len(comp.ToolCalls) != 1 || comp.ToolCalls[0].Id != "c1" {
+		t.Fatalf("fallback comp = %+v delta=%q", comp, fallbackDelta)
+	}
+	if !comp.Usage.PromptEstimated || !comp.Usage.CompletionEstimated {
+		t.Fatalf("fallback usage should be estimated: %+v", comp.Usage)
+	}
+	if comp.Usage.SystemPromptTokens <= 0 || comp.Usage.ToolDefinitionTokens <= 0 || comp.Usage.PromptTokens < comp.Usage.SystemPromptTokens+comp.Usage.ToolDefinitionTokens {
+		t.Fatalf("fallback prompt estimate must include system prompt: %+v", comp.Usage)
+	}
+	if comp.Usage.CompletionTokens <= 0 {
+		t.Fatalf("fallback completion estimate = %+v", comp.Usage)
+	}
+
+	// Cancelling a running stream stops it promptly.
+	started := make(chan struct{})
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+		sseChunk(w, map[string]any{"choices": []map[string]any{{"delta": map[string]any{"content": "第一段"}}}})
+		if flusher != nil {
+			flusher.Flush()
+		}
+		close(started)
+		<-r.Context().Done()
+	}))
+	defer slow.Close()
+	done := make(chan error, 1)
+	go func() {
+		_, err := aiChatStream(context.Background(), "s-cancel", NewAgentSession().ID, AIProvider{BaseURL: slow.URL}, "m", []AIChatMessage{{Role: "user", Content: "hi"}}, AIShellEnv{}, nil)
+		done <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("stream never started")
+	}
+	time.Sleep(50 * time.Millisecond)
+	aiCancelChat("s-cancel")
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "已停止生成") {
+			t.Fatalf("cancel err = %v, want 已停止生成", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("cancelled stream did not return")
+	}
+}
+
+func TestAIExecShellEnvCommandConfirmAndStop(t *testing.T) {
+	srv := startTestShell(t, "tester", "s3cret")
+	var mu sync.Mutex
+	execCalls := 0
+	runFn := func(cmd, cwd string) (string, uint32, string) {
+		mu.Lock()
+		execCalls++
+		mu.Unlock()
+		if strings.Contains(cmd, aiEnvOSMarker) {
+			return aiEnvOSMarker + "Linux\n" + aiEnvShellMarker + "/bin/bash\n" + aiEnvCwdMarker + cwd + "\n", 0, cwd
+		}
+		switch {
+		case cmd == "pwd":
+			return cwd + "\n", 0, cwd
+		case strings.HasPrefix(cmd, "cd "):
+			return "", 0, strings.TrimSpace(strings.TrimPrefix(cmd, "cd "))
+		case strings.HasPrefix(cmd, "echo "):
+			return strings.TrimPrefix(cmd, "echo ") + "\n", 0, cwd
+		case strings.HasPrefix(cmd, "rm "):
+			return "removed\n", 0, cwd
+		case strings.HasPrefix(cmd, "sh -c 'exit 3'"):
+			return "boom\n", 3, cwd
+		case strings.HasPrefix(cmd, "sleep "):
+			time.Sleep(5 * time.Second)
+			return "", 0, cwd
+		default:
+			return "ok:" + cmd + "\n", 0, cwd
+		}
+	}
+	srv.mu.Lock()
+	srv.pty = newFakePTYShell("/home/tester", runFn)
+	srv.mu.Unlock()
+
+	conn, err := dialSSH("127.0.0.1", srv.port(), "tester", "s3cret", "", "", 5*time.Second)
+	if err != nil {
+		t.Fatalf("dialSSH: %v", err)
+	}
+	defer conn.Close()
+	go func() { _, _ = io.Copy(io.Discard, conn) }()
+	handle := registerAIShell("tab-ai", conn, "127.0.0.1", srv.port(), "tester")
+	if handle == nil {
+		t.Fatal("registerAIShell returned nil")
+	}
+	defer unregisterAIShell("tab-ai", handle)
+
+	ctx := context.Background()
+	env := aiGetEnv(ctx, "tab-ai")
+	if !env.Connected || env.Host != "127.0.0.1" || env.Username != "tester" || env.OS != "Linux" || env.Shell != "/bin/bash" || env.Cwd != "/home/tester" {
+		t.Fatalf("aiGetEnv = %+v", env)
+	}
+	if env.Port != srv.port() {
+		t.Fatalf("env port = %d, want %d", env.Port, srv.port())
+	}
+
+	res, err := aiExecCommand(ctx, "exec-1", "tab-ai", "echo hello", false)
+	if err != nil {
+		t.Fatalf("exec echo: %v", err)
+	}
+	if res.Output != "hello" || res.ExitCode != 0 || res.Cwd != "/home/tester" || res.Stopped {
+		t.Fatalf("exec echo result = %+v", res)
+	}
+
+	res, err = aiExecCommand(ctx, "exec-2", "tab-ai", "cd /tmp", false)
+	if err != nil || res.Cwd != "/tmp" {
+		t.Fatalf("exec cd result = %+v err=%v", res, err)
+	}
+	res, err = aiExecCommand(ctx, "exec-3", "tab-ai", "pwd", false)
+	if err != nil || res.Output != "/tmp" || res.Cwd != "/tmp" {
+		t.Fatalf("exec pwd result = %+v err=%v", res, err)
+	}
+	res, err = aiExecCommand(ctx, "exec-4", "tab-ai", "sh -c 'exit 3'", true)
+	if err != nil || res.ExitCode != 3 || res.Output != "boom" || res.Cwd != "/tmp" {
+		t.Fatalf("exec exit result = %+v err=%v", res, err)
+	}
+
+	// A dangerous command must be refused without confirmation, even though
+	// the command itself is classified here.
+	mu.Lock()
+	before := execCalls
+	mu.Unlock()
+	if _, err := aiExecCommand(ctx, "exec-rm", "tab-ai", "rm -rf /tmp/x", false); err == nil || !strings.Contains(err.Error(), "必须经用户确认") {
+		t.Fatalf("unconfirmed rm err = %v", err)
+	}
+	mu.Lock()
+	after := execCalls
+	mu.Unlock()
+	if after != before {
+		t.Fatalf("unconfirmed rm was executed remotely (%d -> %d calls)", before, after)
+	}
+	res, err = aiExecCommand(ctx, "exec-rm-ok", "tab-ai", "rm -rf /tmp/x", true)
+	if err != nil || res.Output != "removed" || res.Cwd != "/tmp" {
+		t.Fatalf("confirmed rm result = %+v err=%v", res, err)
+	}
+
+	// Missing session fails cleanly.
+	if _, err := aiExecCommand(ctx, "exec-missing", "no-such-tab", "pwd", false); err == nil || !strings.Contains(err.Error(), "尚未连接") {
+		t.Fatalf("missing tab err = %v", err)
+	}
+
+	// Stopping a running command returns a stopped result promptly.
+	stopDone := make(chan AIExecResult, 1)
+	stopErr := make(chan error, 1)
+	go func() {
+		r, e := aiExecCommand(ctx, "exec-stop", "tab-ai", "sleep 100", true)
+		stopDone <- r
+		stopErr <- e
+	}()
+	time.Sleep(150 * time.Millisecond)
+	aiStopCommand("exec-stop")
+	select {
+	case r := <-stopDone:
+		if e := <-stopErr; e != nil {
+			t.Fatalf("stopped exec err = %v", e)
+		}
+		if !r.Stopped || r.ExitCode != -1 {
+			t.Fatalf("stopped result = %+v", r)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("aiStopCommand did not stop the command")
+	}
+
+	unregisterAIShell("tab-ai", handle)
+	if env := aiGetEnv(ctx, "tab-ai"); env.Connected || !strings.Contains(env.Error, "尚未连接") {
+		t.Fatalf("after unregister env = %+v", env)
+	}
+}
+
+func TestBuildAISystemPromptDisconnected(t *testing.T) {
+	prompt := buildAISystemPrompt(AIShellEnv{Error: "当前会话尚未连接"})
+	for _, want := range []string{"未连接", "当前会话尚未连接", "run_shell_command"} {
+		if !strings.Contains(prompt, want) {
+			t.Errorf("prompt missing %q:\n%s", want, prompt)
+		}
+	}
+}
+
+func TestBuildOpenAIMessagesWithToolCalls(t *testing.T) {
+	msgs := buildOpenAIMessages("sys", []AIChatMessage{
+		{Role: "user", Content: "go"},
+		{Role: "assistant", Content: "running", ToolCalls: []AIToolCall{{Id: "call_1", Name: "run_shell_command", Arguments: `{"command":"ls"}`}}},
+		{Role: "tool", ToolCallId: "call_1", ToolName: "run_shell_command", Content: "ok"},
+	})
+	if len(msgs) != 4 || msgs[0]["role"] != "system" || msgs[1]["content"] != "go" {
+		t.Fatalf("messages = %+v", msgs)
+	}
+	tcs, _ := msgs[2]["tool_calls"].([]map[string]any)
+	if len(tcs) != 1 || tcs[0]["id"] != "call_1" {
+		t.Fatalf("assistant tool_calls = %+v", msgs[2]["tool_calls"])
+	}
+	fn, _ := tcs[0]["function"].(map[string]any)
+	if fn["name"] != "run_shell_command" || fn["arguments"] != `{"command":"ls"}` {
+		t.Fatalf("function = %+v", fn)
+	}
+	if msgs[3]["tool_call_id"] != "call_1" || msgs[3]["name"] != "run_shell_command" {
+		t.Fatalf("tool message = %+v", msgs[3])
+	}
+}
