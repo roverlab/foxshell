@@ -2,7 +2,7 @@
 // with -target. Tests in this file share the test binary's temporary
 // sessions file, so each test creates its own uniquely named sessions.
 import { expect, open, test } from "nsgo/test";
-import { loadAIConfig, loadAIChats, saveAIChats, saveAIConfig, testAIChatModels, testAIOpenCodeSessions, testSftpLocalDir, testWebDAVURL, testS3Endpoint, saveKeys, saveSessions, loadSessions, saveSyncConfig, loadSyncConfig } from "xshell";
+import { loadAIConfig, loadAIChats, saveAIChats, saveAIConfig, testAIChatModels, testAIOpenCodeSessions, testSftpLocalDir, testWebDAVURL, testS3Endpoint, saveKeys, saveSessions, loadSessions, saveSyncConfig, loadSyncConfig, appVersion } from "xshell";
 import { transferRoute } from "../ui/sftp/transfer";
 import {
   LIGHT_DEFAULT_ID,
@@ -2947,7 +2947,7 @@ test("sync settings include version management and settings include about", asyn
   await app.waitFor("id:about-page");
   expect(hasText(app, "关于")).toBe(true);
   expect(hasText(app, "FoxShell")).toBe(true);
-  expect(hasText(app, "版本 0.1.0")).toBe(true);
+  expect(hasText(app, "版本 " + appVersion())).toBe(true);
   expect(hasText(app, "dev.nsgo.foxshell")).toBe(true);
   expect(hasText(app, "原生应用")).toBe(true);
 
