@@ -3,6 +3,7 @@ package backend
 import (
 	"fmt"
 	"net"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -122,10 +123,7 @@ func (s *terminalSession) close() {
 	}
 }
 
-const (
-	statusFont     = "Microsoft YaHei UI"
-	statusMonoFont = "Consolas"
-)
+const statusFont = "Microsoft YaHei UI"
 
 func statusText(content string, size core.Points, color uint32) core.Text {
 	return core.Text{
@@ -143,7 +141,7 @@ func statusMonoText(content string, size core.Points, color uint32) core.Text {
 	return core.Text{
 		Content: content,
 		Style: core.Style{
-			FontFamily: statusMonoFont,
+			FontFamily: platformMonoFont(runtime.GOOS),
 			FontSize:   size,
 			Color:      core.RGB(color),
 			TextAlign:  core.TextAlignCenter,
@@ -339,7 +337,7 @@ func (t Terminal) Render(cx *core.Scope) core.Node {
 				TestID:              label,
 				Label:               "SSH 终端",
 				AutoFocus:           true,
-				Font:                core.Font{Family: "Consolas", Size: core.Points(14.5)},
+				Font:                currentTerminalFont(),
 				Theme:               lightTheme,
 				DarkTheme:           darkTheme,
 				Padding:             bterm.Padding{X: core.Points(8), Y: core.Points(6)},
