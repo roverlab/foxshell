@@ -1144,6 +1144,21 @@ test("AI token statistics include the system prompt", async () => {
   expect(contextMessages >= 0).toBe(true);
   expect(texts[contextMessages + 1]).toMatch(/^~[0-9][0-9.]*K?$/);
   expect(texts[contextSystem + 1]).not.toBe("—");
+
+  // 点击胶囊可固定详情；再点一次或点击浮层外关闭，浮层之间可直接切换。
+  await app.press("id:ai-context");
+  await app.waitFor("id:ai-context-popover");
+  await app.press("id:ai-context");
+  await app.waitFor("id:ai-context-popover", { state: "gone" });
+
+  await app.press("id:ai-stats");
+  await app.waitFor("id:ai-stats-popover");
+  await app.press("id:ai-tokens");
+  await app.waitFor("id:ai-tokens-popover");
+  expect(app.shows("id:ai-stats-popover")).toBe(false);
+
+  await app.press("id:ai-stats-backdrop");
+  await app.waitFor("id:ai-tokens-popover", { state: "gone" });
 });
 
 test("AI keeps following new replies in a long conversation after scrolling", async () => {

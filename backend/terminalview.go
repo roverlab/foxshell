@@ -12,6 +12,8 @@ import (
 	"github.com/nsgo-dev/nsgo-tsx/pkg/tsx"
 	bterm "github.com/nsgo-dev/nsgo/base/terminal"
 	"github.com/nsgo-dev/nsgo/core"
+	"github.com/nsgo-dev/nsgo/icons/lucide"
+	"github.com/nsgo-dev/nsgo/ui"
 	uiterminal "github.com/nsgo-dev/nsgo/ui/terminal"
 )
 
@@ -147,6 +149,21 @@ func statusMonoText(content string, size core.Points, color uint32) core.Text {
 			TextAlign:  core.TextAlignCenter,
 		},
 	}
+}
+
+// terminalMenuItemLeading draws the leading icons of the terminal's default
+// right-click menu. Copy and paste are a pair, so both carry a glyph.
+func terminalMenuItemLeading(cx *core.Scope, action bterm.Action) core.Node {
+	var glyph func() *core.SVG
+	switch action {
+	case bterm.CopyToClipboard:
+		glyph = lucide.Copy
+	case bterm.PasteFromClipboard:
+		glyph = lucide.ClipboardPaste
+	default:
+		return nil
+	}
+	return ui.Icon(glyph, 14, ui.ColorsOf(cx).Muted)
 }
 
 // Render implements core.Node.
@@ -343,6 +360,7 @@ func (t Terminal) Render(cx *core.Scope) core.Node {
 				Padding:             bterm.Padding{X: core.Points(8), Y: core.Points(6)},
 				AllowClipboardWrite: true,
 				OnSizeChange:        onSizeChange,
+				MenuItemLeading:     terminalMenuItemLeading,
 				Style:               core.Style{FlexGrow: 1, Width: core.Pct(100), Height: core.Pct(100)},
 			}
 		}

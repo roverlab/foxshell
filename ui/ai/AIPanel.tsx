@@ -268,6 +268,7 @@ function PopupShell(props: { testID: string; style?: any; children?: any }) {
   return (
     <View
       testID={props.testID}
+      onPress={() => {}}
       style={[
         {
           position: "absolute",
@@ -310,14 +311,25 @@ function PopHr() {
   return <View style={{ height: 1, marginTop: 10, marginBottom: 10, backgroundColor: C.border }} />;
 }
 
-function StatsPill(props: { turns: () => number; steps: () => number; tokPerSec: () => number }) {
-  const hover = signal(false);
+type StatsPopoverKind = "stats" | "tokens" | "context";
+
+function StatsPill(props: {
+  turns: () => number;
+  steps: () => number;
+  tokPerSec: () => number;
+  active: () => boolean;
+  onEnter: () => void;
+  onLeave: () => void;
+  onToggle: () => void;
+}) {
   return (
     <View
       testID="ai-stats"
-      onMouseEnter={() => hover.set(true)}
-      onMouseLeave={() => hover.set(false)}
-      style={{ position: "relative", flexDirection: "row", alignItems: "center" }}
+      accessibilityLabel="对话统计"
+      onMouseEnter={props.onEnter}
+      onMouseLeave={props.onLeave}
+      onPress={props.onToggle}
+      style={{ position: "relative", flexDirection: "row", alignItems: "center", cursor: "pointer" }}
     >
       <View
         style={{
@@ -328,7 +340,10 @@ function StatsPill(props: { turns: () => number; steps: () => number; tokPerSec:
           flexDirection: "row",
           alignItems: "center",
           gap: 5,
-          backgroundColor: hover() ? C.bgHover : "transparent",
+          backgroundColor: props.active() ? C.bgHover : "transparent",
+          transitionProperty: "background-color",
+          transitionDuration: motion(),
+          transitionTimingFunction: EASE,
         }}
       >
         <Icon name="clock" size={12} color={C.textFaint} />
@@ -343,33 +358,41 @@ function StatsPill(props: { turns: () => number; steps: () => number; tokPerSec:
           </Text>
         ) : null}
       </View>
-      {hover() ? (
-        <PopupShell testID="ai-stats-popover" style={{ left: -8, width: 266, bottom: 30 }}>
-        <PopupHead icon="clock" title="对话统计" extra={`${props.turns()} 轮 ${props.steps()} 步`} />
-          <PopHr />
-          <PopRow label="模型用时" value="—" />
-          <PopRow label="工具调用用时" value="—" />
-          <PopRow label="首 token 平均（TTFT）" value="—" />
-          <PopRow label="输出速度（TPS）" value={props.tokPerSec() > 0 ? `${props.tokPerSec()} tok/s` : "—"} />
-        </PopupShell>
-      ) : null}
     </View>
   );
 }
 
-function TokenPill(props: { usage: () => AIUsageStat }) {
-  const hover = signal(false);
+function StatsPopover(props: { turns: () => number; steps: () => number; tokPerSec: () => number }) {
+  return (
+    <PopupShell testID="ai-stats-popover" style={{ left: 8, width: 266, bottom: M.statusH + 4 }}>
+      <PopupHead icon="clock" title="对话统计" extra={`${props.turns()} 轮 ${props.steps()} 步`} />
+      <PopHr />
+      <PopRow label="模型用时" value="—" />
+      <PopRow label="工具调用用时" value="—" />
+      <PopRow label="首 token 平均（TTFT）" value="—" />
+      <PopRow label="输出速度（TPS）" value={props.tokPerSec() > 0 ? `${props.tokPerSec()} tok/s` : "—"} />
+    </PopupShell>
+  );
+}
+
+function TokenPill(props: {
+  usage: () => AIUsageStat;
+  active: () => boolean;
+  onEnter: () => void;
+  onLeave: () => void;
+  onToggle: () => void;
+}) {
   const total = () => props.usage().totalPrompt + props.usage().totalCompletion;
   const pct = () => (props.usage().totalPrompt > 0 ? Math.round((props.usage().totalCached / props.usage().totalPrompt) * 100) : 0);
   // Local estimates (used when a provider omits usage) are marked with "~".
   const prefix = () => (props.usage().estimated ? "~" : "");
-  const approx = (n: number) => `${prefix()}${n.toLocaleString("en-US")} tok`;
-  const systemPrompt = () => props.usage().totalSystemPromptTokens;
   return (
     <View
       testID="ai-tokens"
-      onMouseEnter={() => hover.set(true)}
-      onMouseLeave={() => hover.set(false)}
+      accessibilityLabel="Token 用量"
+      onMouseEnter={props.onEnter}
+      onMouseLeave={props.onLeave}
+      onPress={props.onToggle}
       style={{
         position: "relative",
         height: 22,
@@ -380,46 +403,57 @@ function TokenPill(props: { usage: () => AIUsageStat }) {
         borderLeftWidth: 1,
         borderLeftColor: C.border,
         flexShrink: 0,
+        cursor: "pointer",
       }}
     >
-      <Icon name="database" size={11.5} color={C.textFaint} />
+      <Icon name="database" size={11.5} color={props.active() ? C.textMuted : C.textFaint} />
       <Text style={{ fontFamily: FONT_MONO, fontSize: 11, fontWeight: 600, lineHeight: 16, color: C.text }}>{`${prefix()}${fmtTok(total())}`}</Text>
-      <Text style={{ fontFamily: FONT_UI, fontSize: 11, lineHeight: 16, color: C.textMuted }}>tok ·</Text>
-      <Text testID="ai-tok-pct" style={{ fontFamily: FONT_UI, fontSize: 11, lineHeight: 16, color: C.textSecondary }}>
+      <Text style={{ fontFamily: FONT_UI, fontSize: 11, lineHeight: 16, color: props.active() ? C.text : C.textMuted }}>tok ·</Text>
+      <Text testID="ai-tok-pct" style={{ fontFamily: FONT_UI, fontSize: 11, lineHeight: 16, color: props.active() ? C.text : C.textSecondary }}>
         {`${pct()}%`}
       </Text>
-      {hover() ? (
-        <PopupShell testID="ai-tokens-popover" style={{ width: 254, right: -96 }}>
-          <PopupHead icon="database" title="Token 用量" extra={approx(total())} />
-          <PopHr />
-          <PopRow label="缓存命中" value={`${pct()}%`} />
-          <PopRow
-            label="未缓存输入"
-            value={approx(Math.max(0, props.usage().totalPrompt - props.usage().totalCached))}
-          />
-          <PopRow label="缓存读取" value={approx(props.usage().totalCached)} />
-          <PopRow label="其中系统提示词" value={systemPrompt() > 0 ? `~${systemPrompt().toLocaleString("en-US")} tok` : "—"} />
-          <PopRow label="输出" value={approx(props.usage().totalCompletion)} />
-        </PopupShell>
-      ) : null}
     </View>
   );
 }
 
-function ContextPill(props: { pct: () => number; usage: () => AIUsageStat }) {
-  const hover = signal(false);
+function TokenPopover(props: { usage: () => AIUsageStat }) {
+  const total = () => props.usage().totalPrompt + props.usage().totalCompletion;
+  const pct = () => (props.usage().totalPrompt > 0 ? Math.round((props.usage().totalCached / props.usage().totalPrompt) * 100) : 0);
+  const prefix = () => (props.usage().estimated ? "~" : "");
+  const approx = (n: number) => `${prefix()}${n.toLocaleString("en-US")} tok`;
+  const systemPrompt = () => props.usage().totalSystemPromptTokens;
+  return (
+    <PopupShell testID="ai-tokens-popover" style={{ width: 254, right: 40, bottom: M.statusH + 4 }}>
+      <PopupHead icon="database" title="Token 用量" extra={approx(total())} />
+      <PopHr />
+      <PopRow label="缓存命中" value={`${pct()}%`} />
+      <PopRow
+        label="未缓存输入"
+        value={approx(Math.max(0, props.usage().totalPrompt - props.usage().totalCached))}
+      />
+      <PopRow label="缓存读取" value={approx(props.usage().totalCached)} />
+      <PopRow label="其中系统提示词" value={systemPrompt() > 0 ? `~${systemPrompt().toLocaleString("en-US")} tok` : "—"} />
+      <PopRow label="输出" value={approx(props.usage().totalCompletion)} />
+    </PopupShell>
+  );
+}
+
+function ContextPill(props: {
+  pct: () => number;
+  usage: () => AIUsageStat;
+  active: () => boolean;
+  onEnter: () => void;
+  onLeave: () => void;
+  onToggle: () => void;
+}) {
   const percent = () => Math.round(props.pct() * 100);
-  const lastPrompt = () => props.usage().lastPrompt;
-  const systemPromptTokens = () => props.usage().lastSystemPromptTokens;
-  const toolDefinitionTokens = () => props.usage().lastToolDefinitionTokens;
-  // The provider's prompt count already covers the system prompt and tool
-  // definitions; the message share is what remains after those estimates.
-  const messageTokens = () => Math.max(0, lastPrompt() - systemPromptTokens() - toolDefinitionTokens());
   return (
     <View
       testID="ai-context"
-      onMouseEnter={() => hover.set(true)}
-      onMouseLeave={() => hover.set(false)}
+      accessibilityLabel="上下文已用"
+      onMouseEnter={props.onEnter}
+      onMouseLeave={props.onLeave}
+      onPress={props.onToggle}
       style={{
         position: "relative",
         height: 22,
@@ -430,26 +464,37 @@ function ContextPill(props: { pct: () => number; usage: () => AIUsageStat }) {
         borderLeftWidth: 1,
         borderLeftColor: C.border,
         flexShrink: 0,
+        cursor: "pointer",
       }}
     >
       <UsageRing pct={props.pct} />
-      <Text testID="ai-context-pct" style={{ fontFamily: FONT_UI, fontSize: 11, lineHeight: 16, color: C.textMuted }}>
+      <Text testID="ai-context-pct" style={{ fontFamily: FONT_UI, fontSize: 11, lineHeight: 16, color: props.active() ? C.text : C.textMuted }}>
         {`${percent()}%`}
       </Text>
-      {hover() ? (
-        <PopupShell testID="ai-context-popover" style={{ width: 254, right: -48 }}>
-          <PopupHead title="上下文已用" extra={`${percent()}%`} />
-          <View style={{ height: 6, marginTop: 10, marginBottom: 10, borderRadius: R.pill, backgroundColor: C.border, overflow: "hidden", flexDirection: "row" }}>
-            <View style={{ width: `${Math.min(100, percent())}%`, height: "100%", backgroundColor: C.textSecondary }} />
-          </View>
-          <PopRow label="系统提示词" value={systemPromptTokens() > 0 ? `~${fmtTok(systemPromptTokens())}` : "—"} />
-          <PopRow label="工具定义" value={toolDefinitionTokens() > 0 ? `~${fmtTok(toolDefinitionTokens())}` : "—"} />
-          <PopRow label="对话消息" value={`~${fmtTok(messageTokens())}`} />
-          <PopHr />
-          <PopRow label="已用 / 上限" value={`~${fmtTok(lastPrompt())} / 128K`} />
-        </PopupShell>
-      ) : null}
     </View>
+  );
+}
+
+function ContextPopover(props: { pct: () => number; usage: () => AIUsageStat }) {
+  const percent = () => Math.round(props.pct() * 100);
+  const lastPrompt = () => props.usage().lastPrompt;
+  const systemPromptTokens = () => props.usage().lastSystemPromptTokens;
+  const toolDefinitionTokens = () => props.usage().lastToolDefinitionTokens;
+  // The provider's prompt count already covers the system prompt and tool
+  // definitions; the message share is what remains after those estimates.
+  const messageTokens = () => Math.max(0, lastPrompt() - systemPromptTokens() - toolDefinitionTokens());
+  return (
+    <PopupShell testID="ai-context-popover" style={{ width: 254, right: 8, bottom: M.statusH + 4 }}>
+      <PopupHead title="上下文已用" extra={`${percent()}%`} />
+      <View style={{ height: 6, marginTop: 10, marginBottom: 10, borderRadius: R.pill, backgroundColor: C.border, overflow: "hidden", flexDirection: "row" }}>
+        <View style={{ width: `${Math.min(100, percent())}%`, height: "100%", backgroundColor: C.textSecondary }} />
+      </View>
+      <PopRow label="系统提示词" value={systemPromptTokens() > 0 ? `~${fmtTok(systemPromptTokens())}` : "—"} />
+      <PopRow label="工具定义" value={toolDefinitionTokens() > 0 ? `~${fmtTok(toolDefinitionTokens())}` : "—"} />
+      <PopRow label="对话消息" value={`~${fmtTok(messageTokens())}`} />
+      <PopHr />
+      <PopRow label="已用 / 上限" value={`~${fmtTok(lastPrompt())} / 128K`} />
+    </PopupShell>
   );
 }
 
@@ -479,10 +524,31 @@ function AIPanelOpen(props: { ai: AIController }) {
   const sessionLimit = signal(8);
   const pickerOpen = signal(false);
   const pickerQuery = signal("");
+  const popHover = signal<StatsPopoverKind | null>(null);
+  const popPinned = signal<StatsPopoverKind | null>(null);
   const hoverPicker = signal(false);
   const hoverFull = signal(false);
   const hoverSend = signal(false);
   const composerHeight = signal(44);
+  const popActive = () => popHover() ?? popPinned();
+  const hoverPopover = (kind: StatsPopoverKind) => popHover.set(kind);
+  const leavePopover = (kind: StatsPopoverKind) => {
+    if (popHover() === kind) popHover.set(null);
+  };
+  const togglePopover = (kind: StatsPopoverKind) => {
+    const next = popPinned() === kind ? null : kind;
+    popPinned.set(next);
+    popHover.set(next);
+  };
+  const closePopovers = () => {
+    popPinned.set(null);
+    popHover.set(null);
+  };
+  effect(() => {
+    if (entries().length !== 0) return;
+    if (popPinned() !== null) popPinned.set(null);
+    if (popHover() !== null) popHover.set(null);
+  });
   let conversationNode: YNode | null = null;
   let inputNode: YNode | null = null;
   let lastContextKey = contextKey();
@@ -1162,12 +1228,48 @@ function AIPanelOpen(props: { ai: AIController }) {
       <StatusBar testID="ai-statusbar" style={{ gap: 6, paddingLeft: 10, paddingRight: 10 }}>
         {entries().length > 0 ? (
           <>
-            <StatsPill turns={turnsCount} steps={stepsCount} tokPerSec={() => st().usage.tokPerSec} />
-            <TokenPill usage={() => st().usage} />
-            <ContextPill pct={contextPct} usage={() => st().usage} />
+            <StatsPill
+              turns={turnsCount}
+              steps={stepsCount}
+              tokPerSec={() => st().usage.tokPerSec}
+              active={() => popActive() === "stats"}
+              onEnter={() => hoverPopover("stats")}
+              onLeave={() => leavePopover("stats")}
+              onToggle={() => togglePopover("stats")}
+            />
+            <TokenPill
+              usage={() => st().usage}
+              active={() => popActive() === "tokens"}
+              onEnter={() => hoverPopover("tokens")}
+              onLeave={() => leavePopover("tokens")}
+              onToggle={() => togglePopover("tokens")}
+            />
+            <ContextPill
+              pct={contextPct}
+              usage={() => st().usage}
+              active={() => popActive() === "context"}
+              onEnter={() => hoverPopover("context")}
+              onLeave={() => leavePopover("context")}
+              onToggle={() => togglePopover("context")}
+            />
           </>
         ) : null}
       </StatusBar>
+
+      {/* 统计详情浮层挂在面板根级定位，避免被 StatusBar/面板的 overflow: hidden 裁切；
+          悬停时预览，点击后固定，点击浮层外关闭。 */}
+      {entries().length > 0 && popPinned() !== null ? (
+        <View
+          testID="ai-stats-backdrop"
+          onPress={closePopovers}
+          style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: M.statusH, zIndex: 24 }}
+        />
+      ) : null}
+      {entries().length > 0 && popActive() === "stats" ? (
+        <StatsPopover turns={turnsCount} steps={stepsCount} tokPerSec={() => st().usage.tokPerSec} />
+      ) : null}
+      {entries().length > 0 && popActive() === "tokens" ? <TokenPopover usage={() => st().usage} /> : null}
+      {entries().length > 0 && popActive() === "context" ? <ContextPopover pct={contextPct} usage={() => st().usage} /> : null}
 
       {/* click-away layers */}
       {sessionsOpen() ? (
