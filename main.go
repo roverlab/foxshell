@@ -89,7 +89,6 @@ func init() {
 }
 
 func main() {
-	releaseIdleMemory()
 	nsgo.Run(Root,
 		nsgo.WindowSize(1200, 760),
 		nsgo.WindowTitleBar(core.TitleBarHidden, 40),

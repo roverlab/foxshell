@@ -141,26 +141,24 @@ function TabItem(props: {
       onOpenChange={({ open }) => props.onMenuOpenChange(open)}
       trigger={item}
     >
-      <MenuItem testID="tab-menu-copy" text="复制" icon="copy" onSelect={props.onDuplicate} />
+      <MenuItem testID="tab-menu-copy" text="复制会话" onSelect={props.onDuplicate} />
       <MenuSeparator />
+      <MenuItem testID="tab-menu-close-current" text="关闭当前" onSelect={props.onClose} />
       <MenuItem
         testID="tab-menu-close-others"
         text="关闭其它"
-        icon="circle-x"
         disabled={!canCloseOthers()}
         onSelect={props.onCloseOthers}
       />
       <MenuItem
         testID="tab-menu-close-left"
         text="关闭左侧"
-        icon="panel-left-close"
         disabled={!canCloseLeft()}
         onSelect={props.onCloseLeft}
       />
       <MenuItem
         testID="tab-menu-close-right"
         text="关闭右侧"
-        icon="panel-right-close"
         disabled={!canCloseRight()}
         onSelect={props.onCloseRight}
       />

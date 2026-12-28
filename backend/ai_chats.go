@@ -574,6 +574,386 @@ func loadAIChatConversationFromDir(root, sid, cid string) (string, error) {
 	return string(out), nil
 }
 
+// aiChatStoredConversation is the encrypted on-disk conversation shape. It is
+// kept separate from the aggregate document so a windowed update can merge a
+// changed tail without reading or rewriting any other conversation.
+type aiChatStoredConversation struct {
+	ID             string            `json:"id"`
+	Title          string            `json:"title"`
+	Entries        []json.RawMessage `json:"entries"`
+	Draft          string            `json:"draft"`
+	Usage          json.RawMessage   `json:"usage"`
+	ChatProvider   string            `json:"chatProvider"`
+	ChatModel      string            `json:"chatModel"`
+	AgentSessionID string            `json:"agentSessionId"`
+	Messages       []json.RawMessage `json:"messages"`
+	CreatedAt      int64             `json:"createdAt"`
+	UpdatedAt      int64             `json:"updatedAt"`
+}
+
+// aiChatWindowResponse carries only one bounded slice of a conversation plus
+// small metadata and aggregate counters. The interface never receives the
+// unloaded entries or the model context from this call.
+type aiChatWindowResponse struct {
+	ID             string            `json:"id"`
+	Title          string            `json:"title"`
+	Draft          string            `json:"draft"`
+	Usage          json.RawMessage   `json:"usage"`
+	ChatProvider   string            `json:"chatProvider"`
+	ChatModel      string            `json:"chatModel"`
+	AgentSessionID string            `json:"agentSessionId"`
+	CreatedAt      int64             `json:"createdAt"`
+	UpdatedAt      int64             `json:"updatedAt"`
+	Entries        []json.RawMessage `json:"entries"`
+	Start          int               `json:"start"`
+	End            int               `json:"end"`
+	Total          int               `json:"total"`
+	Turns          int               `json:"turns"`
+	Steps          int               `json:"steps"`
+}
+
+// aiChatConversationUpdate is the partial write shape used by the windowed
+// interface. Pointer fields distinguish "leave unchanged" from setting an
+// empty string; entries replace the stored tail from entryStart onward.
+type aiChatConversationUpdate struct {
+	Title          *string            `json:"title,omitempty"`
+	Draft          *string            `json:"draft,omitempty"`
+	Usage          json.RawMessage    `json:"usage,omitempty"`
+	ChatProvider   *string            `json:"chatProvider,omitempty"`
+	ChatModel      *string            `json:"chatModel,omitempty"`
+	AgentSessionID *string            `json:"agentSessionId,omitempty"`
+	CreatedAt      *int64             `json:"createdAt,omitempty"`
+	UpdatedAt      *int64             `json:"updatedAt,omitempty"`
+	EntryStart     *int               `json:"entryStart,omitempty"`
+	Entries        *[]json.RawMessage `json:"entries,omitempty"`
+	Messages       json.RawMessage    `json:"messages,omitempty"`
+}
+
+// readAIChatConversationPlain decrypts one indexed conversation. It is shared
+// by the window and model-context readers so both enforce the same index and
+// id validation without touching other files.
+func readAIChatConversationPlain(root, sid, cid string) ([]byte, error) {
+	if !validAIID(sid) {
+		return nil, fmt.Errorf("AI 对话所属会话 ID 不是有效的 UUID：%q", sid)
+	}
+	if !validAIID(cid) {
+		return nil, fmt.Errorf("AI 对话 ID 不是有效的 UUID：%q", cid)
+	}
+	dir := filepath.Join(root, sid)
+	index, exists, err := readAIChatSessionIndex(dir)
+	if err != nil {
+		return nil, err
+	}
+	found := false
+	for _, entry := range index.Conversations {
+		if entry.ID == cid {
+			found = true
+			break
+		}
+	}
+	if !exists || !found {
+		return nil, fmt.Errorf("AI 对话索引中没有该对话：%s", cid)
+	}
+	path := filepath.Join(dir, cid+".json")
+	sealed, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("AI 对话索引引用的文件缺失：%s", path)
+		}
+		return nil, fmt.Errorf("无法读取 AI 对话文件 %s：%v", path, err)
+	}
+	plain, err := openLocalData(sealed)
+	if err != nil {
+		return nil, fmt.Errorf("AI 对话文件 %s：%v", path, err)
+	}
+	var meta aiChatConversationMeta
+	if err := json.Unmarshal(plain, &meta); err != nil || meta.ID != cid {
+		return nil, fmt.Errorf("AI 对话文件 %s 内容无效", path)
+	}
+	return plain, nil
+}
+
+// loadAIChatWindowFromDir returns the bounded entries slice ending at before
+// (the newest entries when before < 0), clamped by maxEntries and maxBytes.
+// The newest entry of a non-empty window is always included even if it alone
+// exceeds the byte budget, so a large tool output cannot make progress stall.
+func loadAIChatWindowFromDir(root, sid, cid string, before, maxEntries, maxBytes int) (string, error) {
+	plain, err := readAIChatConversationPlain(root, sid, cid)
+	if err != nil {
+		return "", err
+	}
+	var stored aiChatStoredConversation
+	if err := json.Unmarshal(plain, &stored); err != nil {
+		return "", fmt.Errorf("AI 对话文件内容无效：%v", err)
+	}
+	if maxEntries <= 0 {
+		maxEntries = 40
+	}
+	total := len(stored.Entries)
+	end := total
+	if before >= 0 && before < total {
+		end = before
+	}
+	start := end
+	budget := 0
+	for start > 0 && end-start < maxEntries {
+		size := len(stored.Entries[start-1])
+		if end-start > 0 && maxBytes > 0 && budget+size > maxBytes {
+			break
+		}
+		budget += size
+		start--
+	}
+	entries := stored.Entries[start:end]
+	if entries == nil {
+		entries = []json.RawMessage{}
+	}
+	turns, steps := 0, 0
+	for _, raw := range stored.Entries {
+		var e struct {
+			Kind string `json:"kind"`
+			Role string `json:"role"`
+		}
+		if json.Unmarshal(raw, &e) != nil {
+			continue
+		}
+		switch {
+		case e.Kind == "message" && e.Role == "user":
+			turns++
+		case e.Kind == "command":
+			steps++
+		}
+	}
+	out, err := json.Marshal(aiChatWindowResponse{
+		ID:             stored.ID,
+		Title:          stored.Title,
+		Draft:          stored.Draft,
+		Usage:          stored.Usage,
+		ChatProvider:   stored.ChatProvider,
+		ChatModel:      stored.ChatModel,
+		AgentSessionID: stored.AgentSessionID,
+		CreatedAt:      stored.CreatedAt,
+		UpdatedAt:      stored.UpdatedAt,
+		Entries:        entries,
+		Start:          start,
+		End:            end,
+		Total:          total,
+		Turns:          turns,
+		Steps:          steps,
+	})
+	if err != nil {
+		return "", fmt.Errorf("无法编码 AI 对话窗口：%v", err)
+	}
+	return string(out), nil
+}
+
+// loadAIChatMessagesFromDir returns only the model context for one
+// conversation. Older conversations that stored only display entries get the
+// same message fallback the interface used when restoring a full document.
+func loadAIChatMessagesFromDir(root, sid, cid string) (string, error) {
+	plain, err := readAIChatConversationPlain(root, sid, cid)
+	if err != nil {
+		return "", err
+	}
+	var stored struct {
+		Entries  []json.RawMessage `json:"entries"`
+		Messages []json.RawMessage `json:"messages"`
+	}
+	if err := json.Unmarshal(plain, &stored); err != nil {
+		return "", fmt.Errorf("AI 对话文件内容无效：%v", err)
+	}
+	messages := stored.Messages
+	if len(messages) == 0 {
+		messages = []json.RawMessage{}
+		for _, raw := range stored.Entries {
+			var e struct {
+				Kind    string `json:"kind"`
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			}
+			if json.Unmarshal(raw, &e) != nil || e.Kind != "message" {
+				continue
+			}
+			msg, err := json.Marshal(struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			}{Role: e.Role, Content: e.Content})
+			if err != nil {
+				return "", fmt.Errorf("无法编码 AI 对话上下文：%v", err)
+			}
+			messages = append(messages, msg)
+		}
+	}
+	if messages == nil {
+		messages = []json.RawMessage{}
+	}
+	out, err := json.Marshal(messages)
+	if err != nil {
+		return "", fmt.Errorf("无法编码 AI 对话上下文：%v", err)
+	}
+	return string(out), nil
+}
+
+func compactRawJSONItems(items []json.RawMessage) ([]json.RawMessage, error) {
+	out := make([]json.RawMessage, 0, len(items))
+	for _, item := range items {
+		var compact bytes.Buffer
+		if err := json.Compact(&compact, item); err != nil {
+			return nil, err
+		}
+		out = append(out, append(json.RawMessage(nil), compact.Bytes()...))
+	}
+	return out, nil
+}
+
+// updateAIChatConversationToDir merges one partial update into an encrypted
+// conversation file and refreshes only that conversation's index entry. Entry
+// writes replace stored entries from entryStart to the end; the prefix that is
+// no longer in interface memory stays untouched on disk. A missing Messages
+// field leaves the stored model context alone.
+func updateAIChatConversationToDir(root, sid, cid, patch string) error {
+	if !validAIID(sid) {
+		return fmt.Errorf("AI 对话所属会话 ID 不是有效的 UUID：%q", sid)
+	}
+	if !validAIID(cid) {
+		return fmt.Errorf("AI 对话 ID 不是有效的 UUID：%q", cid)
+	}
+	var update aiChatConversationUpdate
+	if err := json.Unmarshal([]byte(patch), &update); err != nil {
+		return fmt.Errorf("AI 对话更新数据无效：%v", err)
+	}
+	dir := filepath.Join(root, sid)
+	path := filepath.Join(dir, cid+".json")
+	stored := aiChatStoredConversation{ID: cid}
+	existing, err := os.ReadFile(path)
+	if err == nil {
+		plain, openErr := openLocalData(existing)
+		if openErr != nil {
+			return fmt.Errorf("AI 对话文件 %s：%v", path, openErr)
+		}
+		if err := json.Unmarshal(plain, &stored); err != nil || stored.ID != cid {
+			return fmt.Errorf("AI 对话文件 %s 内容无效", path)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("无法读取 AI 对话文件 %s：%v", path, err)
+	} else {
+		stored.Title = "新对话"
+	}
+	if stored.Entries == nil {
+		stored.Entries = []json.RawMessage{}
+	}
+	if stored.Messages == nil {
+		stored.Messages = []json.RawMessage{}
+	}
+	if update.Title != nil {
+		stored.Title = *update.Title
+	}
+	if update.Draft != nil {
+		stored.Draft = *update.Draft
+	}
+	if update.ChatProvider != nil {
+		stored.ChatProvider = *update.ChatProvider
+	}
+	if update.ChatModel != nil {
+		stored.ChatModel = *update.ChatModel
+	}
+	if update.AgentSessionID != nil {
+		stored.AgentSessionID = *update.AgentSessionID
+	}
+	if update.CreatedAt != nil {
+		stored.CreatedAt = *update.CreatedAt
+	}
+	if update.UpdatedAt != nil {
+		stored.UpdatedAt = *update.UpdatedAt
+	}
+	if len(update.Usage) > 0 {
+		var usage any
+		if err := json.Unmarshal(update.Usage, &usage); err != nil {
+			return fmt.Errorf("AI 对话用量数据无效：%v", err)
+		}
+		var compact bytes.Buffer
+		if err := json.Compact(&compact, update.Usage); err != nil {
+			return fmt.Errorf("AI 对话用量数据无效：%v", err)
+		}
+		stored.Usage = append(json.RawMessage(nil), compact.Bytes()...)
+	}
+	if update.Entries != nil {
+		start := 0
+		if update.EntryStart != nil {
+			start = *update.EntryStart
+		}
+		if start < 0 || start > len(stored.Entries) {
+			return fmt.Errorf("AI 对话条目起点 %d 超出范围（共 %d 条）", start, len(stored.Entries))
+		}
+		tail, err := compactRawJSONItems(*update.Entries)
+		if err != nil {
+			return fmt.Errorf("AI 对话条目无效：%v", err)
+		}
+		merged := make([]json.RawMessage, 0, start+len(tail))
+		merged = append(merged, stored.Entries[:start]...)
+		merged = append(merged, tail...)
+		stored.Entries = merged
+	}
+	if len(update.Messages) > 0 {
+		var messages []json.RawMessage
+		if err := json.Unmarshal(update.Messages, &messages); err != nil {
+			return fmt.Errorf("AI 对话上下文无效：%v", err)
+		}
+		if messages == nil {
+			messages = []json.RawMessage{}
+		}
+		compact, err := compactRawJSONItems(messages)
+		if err != nil {
+			return fmt.Errorf("AI 对话上下文无效：%v", err)
+		}
+		stored.Messages = compact
+	}
+	if stored.Title == "" {
+		stored.Title = "新对话"
+	}
+	raw, err := json.Marshal(stored)
+	if err != nil {
+		return fmt.Errorf("无法编码 AI 对话：%v", err)
+	}
+	// Read the index before creating the session directory: a missing
+	// directory is a valid first conversation, while a present directory
+	// without index.json is corruption.
+	index, _, err := readAIChatSessionIndex(dir)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("无法创建 AI 对话目录 %s：%v", dir, err)
+	}
+	sealed, err := sealLocalData(raw)
+	if err != nil {
+		return fmt.Errorf("无法加密 AI 对话 %s：%v", path, err)
+	}
+	if err := writeAIAtomic(path, sealed, 0o600); err != nil {
+		return fmt.Errorf("无法写入 AI 对话文件 %s：%v", path, err)
+	}
+	entry := aiChatIndexEntry{
+		ID:         cid,
+		Title:      stored.Title,
+		CreatedAt:  stored.CreatedAt,
+		UpdatedAt:  stored.UpdatedAt,
+		EntryCount: len(stored.Entries),
+	}
+	found := false
+	for i := range index.Conversations {
+		if index.Conversations[i].ID == cid {
+			index.Conversations[i] = entry
+			found = true
+			break
+		}
+	}
+	if !found {
+		index.Conversations = append([]aiChatIndexEntry{entry}, index.Conversations...)
+	}
+	index.Version = aiChatIndexVersion
+	return writeAIChatIndex(dir, index)
+}
+
 // saveAIChatConversationToDir writes one conversation file and updates its
 // index entry without touching any other conversation.
 func saveAIChatConversationToDir(root, sid, cid, data string) error {
@@ -760,6 +1140,42 @@ func deleteAIChatConversation(sessionID, conversationID string) error {
 	return deleteAIChatConversationFromDir(root, sessionID, conversationID)
 }
 
+// loadAIChatWindow reads one bounded slice of a conversation for the visible
+// window; before < 0 means the newest entries.
+func loadAIChatWindow(sessionID, conversationID string, before, maxEntries, maxBytes int) (string, error) {
+	aiChatsMu.Lock()
+	defer aiChatsMu.Unlock()
+	root, err := aiChatsDir()
+	if err != nil {
+		return "", err
+	}
+	return loadAIChatWindowFromDir(root, sessionID, conversationID, before, maxEntries, maxBytes)
+}
+
+// loadAIChatMessages reads only the model context used to continue a
+// conversation, so the interface does not keep it between turns.
+func loadAIChatMessages(sessionID, conversationID string) (string, error) {
+	aiChatsMu.Lock()
+	defer aiChatsMu.Unlock()
+	root, err := aiChatsDir()
+	if err != nil {
+		return "", err
+	}
+	return loadAIChatMessagesFromDir(root, sessionID, conversationID)
+}
+
+// updateAIChatConversation merges metadata, a bounded entry tail and optional
+// model context into one conversation without touching its unloaded prefix.
+func updateAIChatConversation(sessionID, conversationID, patch string) error {
+	aiChatsMu.Lock()
+	defer aiChatsMu.Unlock()
+	root, err := aiChatsDir()
+	if err != nil {
+		return err
+	}
+	return updateAIChatConversationToDir(root, sessionID, conversationID, patch)
+}
+
 func init() {
 	tsx.RegisterFunctions("xshell", map[string]any{
 		"loadAIChats":              loadAIChats,
@@ -768,6 +1184,9 @@ func init() {
 		"saveAIChatSession":        saveAIChatSession,
 		"loadAIChatIndex":          loadAIChatIndex,
 		"loadAIChatConversation":   loadAIChatConversation,
+		"loadAIChatWindow":         loadAIChatWindow,
+		"loadAIChatMessages":       loadAIChatMessages,
+		"updateAIChatConversation": updateAIChatConversation,
 		"saveAIChatConversation":   saveAIChatConversation,
 		"deleteAIChatConversation": deleteAIChatConversation,
 		"releaseMemory":            scheduleMemoryRelease,

@@ -11,16 +11,17 @@ var memoryRelease = struct {
 	timer *time.Timer
 }{}
 
-// scheduleMemoryRelease returns already freed heap pages to the OS shortly
-// after conversation content is unloaded. Calls are coalesced so switching or
-// closing several tabs costs only one collection.
+// scheduleMemoryRelease returns the heap pages of the conversation that just
+// became unreachable to the OS, after the new conversation has painted. Calls
+// are coalesced and deliberately delayed so switching/new-chat animations and
+// the first frame do not pay for a full collection.
 func scheduleMemoryRelease() {
 	memoryRelease.Lock()
 	defer memoryRelease.Unlock()
 	if memoryRelease.timer != nil {
 		return
 	}
-	memoryRelease.timer = time.AfterFunc(350*time.Millisecond, func() {
+	memoryRelease.timer = time.AfterFunc(500*time.Millisecond, func() {
 		memoryRelease.Lock()
 		memoryRelease.timer = nil
 		memoryRelease.Unlock()

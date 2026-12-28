@@ -288,3 +288,262 @@ func TestAIChatConversationLazyStore(t *testing.T) {
 		t.Fatalf("index after clearing = %q, %v; want empty", indexJSON, err)
 	}
 }
+
+func TestAIChatWindowAndPartialUpdate(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "chats")
+	sid := uuid.NewString()
+	cid := uuid.NewString()
+	entries := make([]map[string]any, 0, 100)
+	for i := 0; i < 100; i++ {
+		entryID := uuid.NewString()
+		switch i % 3 {
+		case 0:
+			entries = append(entries, map[string]any{
+				"id": entryID, "kind": "message", "role": "user", "content": fmt.Sprintf("question-%03d", i),
+			})
+		case 1:
+			entries = append(entries, map[string]any{
+				"id": entryID, "kind": "command", "command": fmt.Sprintf("echo %d", i),
+				"status": "done", "output": "ok", "exitCode": 0,
+			})
+		default:
+			entries = append(entries, map[string]any{
+				"id": entryID, "kind": "message", "role": "assistant", "content": fmt.Sprintf("answer-%03d", i),
+			})
+		}
+	}
+	conv := map[string]any{
+		"id": cid, "title": "windowed", "entries": entries, "draft": "saved-draft",
+		"usage":        map[string]any{"totalPrompt": 12, "totalCompletion": 34},
+		"chatProvider": "provider", "chatModel": "model", "agentSessionId": "agent-session",
+		"messages":  []map[string]any{{"role": "user", "content": "context-only"}, {"role": "assistant", "content": "reply-only"}},
+		"createdAt": 100, "updatedAt": 200,
+	}
+	doc, _ := json.Marshal(map[string]any{"version": 1, "sessions": map[string]any{sid: []any{conv}}})
+	if err := saveAIChatsToDir(root, string(doc)); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+
+	decodeWindow := func(got string) struct {
+		Title   string            `json:"title"`
+		Draft   string            `json:"draft"`
+		Entries []json.RawMessage `json:"entries"`
+		Start   int               `json:"start"`
+		End     int               `json:"end"`
+		Total   int               `json:"total"`
+		Turns   int               `json:"turns"`
+		Steps   int               `json:"steps"`
+	} {
+		var w struct {
+			Title   string            `json:"title"`
+			Draft   string            `json:"draft"`
+			Entries []json.RawMessage `json:"entries"`
+			Start   int               `json:"start"`
+			End     int               `json:"end"`
+			Total   int               `json:"total"`
+			Turns   int               `json:"turns"`
+			Steps   int               `json:"steps"`
+		}
+		if err := json.Unmarshal([]byte(got), &w); err != nil {
+			t.Fatalf("window json = %s, %v", got, err)
+		}
+		return w
+	}
+	contentOf := func(raw json.RawMessage) string {
+		var e struct {
+			Content string `json:"content"`
+		}
+		_ = json.Unmarshal(raw, &e)
+		return e.Content
+	}
+
+	latest := decodeWindow(mustAIChatWindow(t, root, sid, cid, -1, 10, 1<<20))
+	if latest.Total != 100 || latest.Start != 90 || latest.End != 100 || len(latest.Entries) != 10 {
+		t.Fatalf("latest window = %+v", latest)
+	}
+	if latest.Turns != 34 || latest.Steps != 33 {
+		t.Fatalf("window counters turns=%d steps=%d, want 34/33", latest.Turns, latest.Steps)
+	}
+	if got := contentOf(latest.Entries[0]); got != "question-090" {
+		t.Fatalf("oldest visible entry = %q, want question-090", got)
+	}
+	if latest.Title != "windowed" || latest.Draft != "saved-draft" {
+		t.Fatalf("window metadata = %+v", latest)
+	}
+
+	older := decodeWindow(mustAIChatWindow(t, root, sid, cid, 90, 10, 1<<20))
+	if older.Start != 80 || older.End != 90 || len(older.Entries) != 10 {
+		t.Fatalf("older window = %+v", older)
+	}
+	earliest := decodeWindow(mustAIChatWindow(t, root, sid, cid, 5, 10, 1<<20))
+	if earliest.Start != 0 || earliest.End != 5 || len(earliest.Entries) != 5 {
+		t.Fatalf("earliest window = %+v", earliest)
+	}
+	tinyBudget := decodeWindow(mustAIChatWindow(t, root, sid, cid, 90, 10, 1))
+	if tinyBudget.Start != 89 || tinyBudget.End != 90 || len(tinyBudget.Entries) != 1 {
+		t.Fatalf("byte budget must still keep the newest entry: %+v", tinyBudget)
+	}
+
+	// Model context is loaded separately from the visible window.
+	msgsJSON, err := loadAIChatMessagesFromDir(root, sid, cid)
+	if err != nil {
+		t.Fatalf("load messages: %v", err)
+	}
+	var msgs []map[string]any
+	if err := json.Unmarshal([]byte(msgsJSON), &msgs); err != nil || len(msgs) != 2 || msgs[0]["content"] != "context-only" {
+		t.Fatalf("messages = %s, %v", msgsJSON, err)
+	}
+
+	// Replace only the tail from entryStart; the unloaded prefix and all other
+	// fields remain on disk. Messages supplied in the same patch are replaced.
+	newEntryID := uuid.NewString()
+	tail := []map[string]any{
+		{"id": uuid.NewString(), "kind": "message", "role": "assistant", "content": "edited-095"},
+		{"id": newEntryID, "kind": "command", "command": "tail", "status": "done", "output": "tail-output", "exitCode": 0},
+	}
+	patch, _ := json.Marshal(map[string]any{
+		"title": "windowed-2", "draft": "draft-2",
+		"usage": map[string]any{"totalPrompt": 99}, "chatProvider": "provider-2", "chatModel": "model-2",
+		"agentSessionId": "agent-2", "updatedAt": 555,
+		"entryStart": 95, "entries": tail,
+		"messages": []map[string]any{{"role": "user", "content": "new-context"}},
+	})
+	if err := updateAIChatConversationToDir(root, sid, cid, string(patch)); err != nil {
+		t.Fatalf("partial update: %v", err)
+	}
+
+	plain := loadStoredConversationForTest(t, root, sid, cid)
+	var stored struct {
+		Title    string            `json:"title"`
+		Draft    string            `json:"draft"`
+		Entries  []json.RawMessage `json:"entries"`
+		Messages []json.RawMessage `json:"messages"`
+	}
+	if err := json.Unmarshal(plain, &stored); err != nil {
+		t.Fatalf("stored conversation json: %v", err)
+	}
+	if stored.Title != "windowed-2" || stored.Draft != "draft-2" || len(stored.Entries) != 97 {
+		t.Fatalf("stored after partial update title=%q draft=%q entries=%d", stored.Title, stored.Draft, len(stored.Entries))
+	}
+	if got := contentOf(stored.Entries[92]); got != "answer-092" {
+		t.Fatalf("unloaded prefix entry 92 = %q, want answer-092", got)
+	}
+	if !strings.Contains(string(stored.Entries[94]), "echo 94") {
+		t.Fatalf("unloaded prefix entry 94 = %s, want the original command", stored.Entries[94])
+	}
+	if got := contentOf(stored.Entries[95]); got != "edited-095" {
+		t.Fatalf("tail entry 95 = %q, want edited-095", got)
+	}
+	if !strings.Contains(string(stored.Entries[96]), "tail-output") {
+		t.Fatalf("tail entry 96 = %s", stored.Entries[96])
+	}
+	if len(stored.Messages) != 1 || !strings.Contains(string(stored.Messages[0]), "new-context") {
+		t.Fatalf("stored messages = %s", stored.Messages)
+	}
+	indexJSON := mustAIChatIndex(t, root, sid)
+	var index aiChatIndex
+	if err := json.Unmarshal([]byte(indexJSON), &index); err != nil {
+		t.Fatalf("index json: %v", err)
+	}
+	if len(index.Conversations) != 1 || index.Conversations[0].Title != "windowed-2" ||
+		index.Conversations[0].EntryCount != 97 || index.Conversations[0].UpdatedAt != 555 {
+		t.Fatalf("index after partial update = %+v", index.Conversations)
+	}
+
+	// A messages-only update leaves the entries and metadata alone.
+	if err := updateAIChatConversationToDir(root, sid, cid, `{"messages":[{"role":"user","content":"only-msg"}]}`); err != nil {
+		t.Fatalf("messages-only update: %v", err)
+	}
+	plain = loadStoredConversationForTest(t, root, sid, cid)
+	var afterMessages struct {
+		Title    string            `json:"title"`
+		Entries  []json.RawMessage `json:"entries"`
+		Messages []json.RawMessage `json:"messages"`
+	}
+	if err := json.Unmarshal(plain, &afterMessages); err != nil {
+		t.Fatalf("stored after messages update: %v", err)
+	}
+	if afterMessages.Title != "windowed-2" || len(afterMessages.Entries) != 97 || len(afterMessages.Messages) != 1 {
+		t.Fatalf("messages-only update changed other fields: title=%q entries=%d messages=%d",
+			afterMessages.Title, len(afterMessages.Entries), len(afterMessages.Messages))
+	}
+
+	// An out-of-range entryStart is rejected without changing the file.
+	if err := updateAIChatConversationToDir(root, sid, cid, `{"title":"must-not-write","entryStart":98,"entries":[]}`); err == nil {
+		t.Fatal("out-of-range entryStart was accepted")
+	}
+	if got := loadStoredConversationForTest(t, root, sid, cid); !strings.Contains(string(got), `"windowed-2"`) {
+		t.Fatalf("failed update changed the file: %s", got)
+	}
+
+	// The same partial writer creates a brand-new conversation and its index.
+	cid2 := uuid.NewString()
+	create, _ := json.Marshal(map[string]any{
+		"title": "created", "draft": "", "entryStart": 0,
+		"entries":   []map[string]any{{"id": uuid.NewString(), "kind": "message", "role": "user", "content": "first"}},
+		"createdAt": 600, "updatedAt": 601,
+	})
+	if err := updateAIChatConversationToDir(root, sid, cid2, string(create)); err != nil {
+		t.Fatalf("create through update: %v", err)
+	}
+	indexJSON = mustAIChatIndex(t, root, sid)
+	index = aiChatIndex{}
+	if err := json.Unmarshal([]byte(indexJSON), &index); err != nil || len(index.Conversations) != 2 || index.Conversations[0].ID != cid2 {
+		t.Fatalf("index after create = %s, %v", indexJSON, err)
+	}
+
+	// A brand-new session directory has no index yet; the partial writer must
+	// create the first conversation and its index rather than treating the
+	// freshly created directory as corrupt.
+	freshSID := uuid.NewString()
+	freshCID := uuid.NewString()
+	firstPatch, _ := json.Marshal(map[string]any{
+		"title": "fresh", "draft": "", "entryStart": 0,
+		"entries":   []map[string]any{{"id": uuid.NewString(), "kind": "message", "role": "user", "content": "fresh-first"}},
+		"messages":  []map[string]any{{"role": "user", "content": "fresh-first"}},
+		"createdAt": 700, "updatedAt": 701,
+	})
+	if err := updateAIChatConversationToDir(root, freshSID, freshCID, string(firstPatch)); err != nil {
+		t.Fatalf("create first conversation in fresh session: %v", err)
+	}
+	freshWindow := decodeWindow(mustAIChatWindow(t, root, freshSID, freshCID, -1, 10, 1<<20))
+	if freshWindow.Total != 1 || len(freshWindow.Entries) != 1 || freshWindow.Title != "fresh" {
+		t.Fatalf("fresh window = %+v", freshWindow)
+	}
+	indexJSON = mustAIChatIndex(t, root, freshSID)
+	index = aiChatIndex{}
+	if err := json.Unmarshal([]byte(indexJSON), &index); err != nil || len(index.Conversations) != 1 || index.Conversations[0].ID != freshCID || index.Conversations[0].EntryCount != 1 {
+		t.Fatalf("fresh index = %s, %v", indexJSON, err)
+	}
+}
+
+func mustAIChatWindow(t *testing.T, root, sid, cid string, before, maxEntries, maxBytes int) string {
+	t.Helper()
+	out, err := loadAIChatWindowFromDir(root, sid, cid, before, maxEntries, maxBytes)
+	if err != nil {
+		t.Fatalf("load window: %v", err)
+	}
+	return out
+}
+
+func loadStoredConversationForTest(t *testing.T, root, sid, cid string) []byte {
+	t.Helper()
+	sealed, err := os.ReadFile(filepath.Join(root, sid, cid+".json"))
+	if err != nil {
+		t.Fatalf("read conversation: %v", err)
+	}
+	plain, err := openLocalData(sealed)
+	if err != nil {
+		t.Fatalf("open conversation: %v", err)
+	}
+	return plain
+}
+
+func mustAIChatIndex(t *testing.T, root, sid string) string {
+	t.Helper()
+	out, err := loadAIChatSessionIndexFromDir(root, sid)
+	if err != nil {
+		t.Fatalf("load index: %v", err)
+	}
+	return out
+}

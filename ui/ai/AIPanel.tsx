@@ -34,7 +34,7 @@ function relativeTime(ts: number): string {
 
 function conversationMeta(c: AIConversation): string {
   const when = relativeTime(c.updatedAt);
-  const count = c.entries.length > 0 ? c.entries.length : c.storedEntryCount ?? 0;
+  const count = c.entryCount > 0 ? c.entryCount : c.storedEntryCount ?? 0;
   return count > 0 ? `${count} 条消息 · ${when}` : `暂无消息 · ${when}`;
 }
 
@@ -512,11 +512,16 @@ function AIPanelOpen(props: { ai: AIController }) {
   const tabId = () => ai.activeTabId();
   const config = () => ai.config();
   const entries = () => ai.entries();
+  const windowInfo = () => ai.windowInfo();
   const conversations = () => ai.conversations();
   const activeCid = () => ai.activeConversationId();
   const contextKey = () => `${ai.sessionId()}:${activeCid()}`;
-  const turnsCount = () => entries().filter((e) => e.kind === "message" && e.role === "user").length;
-  const stepsCount = () => entries().filter((e) => e.kind === "command").length;
+  const historyKey = () => {
+    const w = windowInfo();
+    return w.browsing ? `${activeCid()}:${w.start}:${w.end}` : "";
+  };
+  const turnsCount = () => st().turnsCount;
+  const stepsCount = () => st().stepsCount;
   const contextPct = () => Math.min(1, st().usage.lastPrompt / CONTEXT_WINDOW);
 
   const sessionsOpen = signal(false);
@@ -552,6 +557,7 @@ function AIPanelOpen(props: { ai: AIController }) {
   let conversationNode: YNode | null = null;
   let inputNode: YNode | null = null;
   let lastContextKey = contextKey();
+  let lastHistoryKey = "";
   let lastSessionId = ai.sessionId();
 
   // ---- Selection copy chip -------------------------------------------------
@@ -638,6 +644,34 @@ function AIPanelOpen(props: { ai: AIController }) {
         if (contextKey() === key) stickToLatest();
       })
       .catch(() => {});
+  });
+
+  // History pages replace each other: after a page loads, show the end of that
+  // page (adjacent to what was just read); returning to the live tail follows
+  // the newest messages again. Live appends do not change this key, so a user
+  // who scrolled up in the tail is not yanked back down.
+  effect(() => {
+    const key = historyKey();
+    if (key === lastHistoryKey) return;
+    const wasBrowsing = lastHistoryKey !== "";
+    lastHistoryKey = key;
+    if (key !== "") {
+      followLatest = false;
+      selChip.set(null);
+      void aiPause(24)
+        .then(() => {
+          if (historyKey() === key) stickToLatest();
+        })
+        .catch(() => {});
+    } else if (wasBrowsing) {
+      followLatest = true;
+      selChip.set(null);
+      void aiPause(24)
+        .then(() => {
+          if (historyKey() === "") stickToLatest();
+        })
+        .catch(() => {});
+    }
   });
 
   effect(() => {
@@ -934,7 +968,7 @@ function AIPanelOpen(props: { ai: AIController }) {
               scrollOffsetY = e.offset.y;
               viewportHeight = e.size.height;
               const gap = e.contentSize.height - (e.offset.y + e.size.height);
-              followLatest = gap <= 48;
+              followLatest = !windowInfo().browsing && gap <= 48;
             }}
             style={{ flexGrow: 1, minHeight: 0, alignSelf: "stretch", backgroundColor: "transparent" }}
           >
@@ -992,6 +1026,34 @@ function AIPanelOpen(props: { ai: AIController }) {
                 } as any
               }
             >
+              {windowInfo().browsing ? (
+                <View testID="ai-history-status" style={{ alignItems: "center", paddingBottom: 8, flexShrink: 0 }}>
+                  <Text style={{ fontFamily: FONT_UI, fontSize: FS.xs, lineHeight: 16, color: C.textMuted }}>
+                    {`正在查看历史消息（第 ${windowInfo().start + 1}–${windowInfo().end} 条 / 共 ${windowInfo().total} 条）`}
+                  </Text>
+                </View>
+              ) : null}
+              {windowInfo().start > 0 ? (
+                <View
+                  testID="ai-load-older"
+                  accessibilityLabel="加载更早消息"
+                  onPress={() => ai.loadOlder()}
+                  style={{
+                    height: 28,
+                    marginBottom: 8,
+                    borderRadius: R.sm,
+                    alignItems: "center",
+                    justifyContent: "center",
+                    backgroundColor: C.bgHover,
+                    cursor: "pointer",
+                    flexShrink: 0,
+                  }}
+                >
+                  <Text style={{ fontFamily: FONT_UI, fontSize: FS.xs, lineHeight: 16, color: C.textSecondary }}>
+                    {`加载更早消息（还有 ${windowInfo().start} 条）`}
+                  </Text>
+                </View>
+              ) : null}
               <Each of={entries()} key={(e) => `${activeCid()}:${e.id}`}>
                 {(entry) => {
                   const item = () => entry();
@@ -1004,6 +1066,37 @@ function AIPanelOpen(props: { ai: AIController }) {
                   );
                 }}
               </Each>
+              {windowInfo().browsing ? (
+                <View
+                  testID="ai-history-actions"
+                  style={{ marginTop: 8, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 8, flexShrink: 0 }}
+                >
+                  {windowInfo().start === 0 ? (
+                    <Text testID="ai-history-earliest" style={{ fontFamily: FONT_UI, fontSize: FS.xs, lineHeight: 16, color: C.textFaint }}>
+                      已到最早消息
+                    </Text>
+                  ) : null}
+                  <View
+                    testID="ai-back-to-latest"
+                    accessibilityLabel="回到最新对话"
+                    onPress={() => ai.backToLatest()}
+                    style={{
+                      height: 28,
+                      paddingLeft: 12,
+                      paddingRight: 12,
+                      borderRadius: R.sm,
+                      alignItems: "center",
+                      justifyContent: "center",
+                      backgroundColor: C.bgHover,
+                      cursor: "pointer",
+                    }}
+                  >
+                    <Text style={{ fontFamily: FONT_UI, fontSize: FS.xs, lineHeight: 16, color: C.textSecondary }}>
+                      回到最新对话
+                    </Text>
+                  </View>
+                </View>
+              ) : null}
             </View>
           </Scroll>
           {selChip() ? (

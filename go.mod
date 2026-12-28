@@ -10,8 +10,8 @@ tool (
 require (
 	github.com/denisbrodbeck/machineid v1.0.1
 	github.com/google/uuid v1.6.0
-	github.com/nsgo-dev/nsgo v0.7.0
-	github.com/nsgo-dev/nsgo-tsx v0.2.0
+	github.com/nsgo-dev/nsgo v0.7.1-nightly.20261227
+	github.com/nsgo-dev/nsgo-tsx v0.2.1-0.20261227171718-d793a3d7d39f
 	github.com/pkg/sftp v1.13.13
 	golang.org/x/crypto v0.61.0
 	golang.org/x/net v0.64.0
@@ -21,7 +21,7 @@ require (
 require (
 	cloud.google.com/go/compute/metadata v0.10.0 // indirect
 	github.com/MoeForge/moego v0.1.0-alpha.3 // indirect
-	github.com/MoeForge/moejs v0.1.1 // indirect
+	github.com/MoeForge/moejs v0.2.0-alpha.5 // indirect
 	github.com/alecthomas/chroma/v2 v2.27.0 // indirect
 	github.com/andybalholm/brotli v1.3.0 // indirect
 	github.com/clipperhouse/displaywidth v0.11.0 // indirect

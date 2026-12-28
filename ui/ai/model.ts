@@ -6,8 +6,10 @@ import {
   loadAIConfig,
   loadAIChatConversation,
   loadAIChatIndex,
+  loadAIChatMessages,
+  loadAIChatWindow,
   newUUID,
-  saveAIChatConversation,
+  updateAIChatConversation,
 } from "xshell";
 
 // ---- Provider / config types ----------------------------------------------
@@ -129,7 +131,15 @@ export function blankUsage(): AIUsageStat {
 export interface AIConversation {
   id: string;
   title: string;
+  /** Hot tail window of the transcript. Older entries stay encrypted on disk. */
   entries: AIEntry[];
+  /** Absolute index of entries[0] in the full stored entry list. */
+  entryStart: number;
+  /** Total entries in the full conversation (loaded window + unloaded prefix). */
+  entryCount: number;
+  /** Full-conversation counters that keep working while older entries are unloaded. */
+  turnsCount: number;
+  stepsCount: number;
   draft: string;
   usage: AIUsageStat;
   /** Provider/model chosen for this conversation. Empty means "use the
@@ -138,8 +148,6 @@ export interface AIConversation {
   chatModel: string;
   /** OpenCode Agent session UUID: stable for every request in this conversation. */
   agentSessionId: string;
-  /** OpenAI-format message history used to continue the conversation. */
-  messages: AIChatMessageData[];
   createdAt: number;
   updatedAt: number;
 
@@ -188,6 +196,12 @@ export interface AIController {
   /** Saved server session that owns the visible AI conversations. */
   sessionId: () => string;
   entries: () => AIEntry[];
+  /** Bounds of the currently displayed transcript window (live tail or older page). */
+  windowInfo: () => { start: number; end: number; total: number; browsing: boolean };
+  /** Load the next earlier page on demand, replacing any older history page. */
+  loadOlder: () => void;
+  /** Leave history browsing and return to the bounded live tail. */
+  backToLatest: () => void;
   activeState: () => AIState;
   activeConversationId: () => string;
   conversations: () => AIConversation[];
@@ -372,6 +386,11 @@ export function readStoredAIConfig(): { cfg: AIConfigData; error: string } {
 
 export const CONTEXT_WINDOW = 128_000;
 export const CONVERSATION_DEFAULT_TITLE = "新对话";
+/** Bounded live transcript window kept in interface memory per open conversation. */
+export const AI_WINDOW_MAX_ENTRIES = 40;
+export const AI_WINDOW_MAX_CHARS = 200_000;
+/** Byte budget for one on-disk history page (raw JSON entry bytes). */
+export const AI_WINDOW_MAX_BYTES = 768 * 1024;
 
 /** Compact token counts the way the status bar shows them: 343K, 23M. */
 export function fmtTok(n: number): string {
@@ -399,12 +418,15 @@ export function blankConversation(
     id,
     title: CONVERSATION_DEFAULT_TITLE,
     entries: [],
+    entryStart: 0,
+    entryCount: 0,
+    turnsCount: 0,
+    stepsCount: 0,
     draft: "",
     usage: blankUsage(),
     chatProvider,
     chatModel,
     agentSessionId,
-    messages: [],
     createdAt: now,
     updatedAt: now,
     busy: false,
@@ -412,6 +434,57 @@ export function blankConversation(
     streamId: "",
     execId: "",
     execTabId: "",
+  };
+}
+
+// ---- Bounded transcript window --------------------------------------------
+
+function entryWindowCost(e: AIEntry): number {
+  if (e.kind === "message") return e.role.length + e.content.length + 64;
+  return e.command.length + e.output.length + e.riskReasons.join("").length + 96;
+}
+
+export function entryCounts(entries: AIEntry[]): { turns: number; steps: number } {
+  let turns = 0;
+  let steps = 0;
+  for (const e of entries) {
+    if (e.kind === "command") steps += 1;
+    else if (e.role === "user") turns += 1;
+  }
+  return { turns, steps };
+}
+
+/**
+ * Apply a changed entry list to a resident conversation while keeping only a
+ * bounded tail in memory. entryStart/entryCount track the full stored list so a
+ * later partial save can merge this tail without losing the unloaded prefix.
+ * User/command counters are updated from the delta before trimming so stats
+ * stay accurate even after old entries leave the window.
+ */
+export function applyEntryWindow(prev: AIConversation, next: AIConversation): AIConversation {
+  const nextEntries = next.entries;
+  const before = entryCounts(prev.entries);
+  const all = entryCounts(nextEntries);
+  let start = nextEntries.length;
+  let kept = 0;
+  let chars = 0;
+  for (let i = nextEntries.length - 1; i >= 0; i -= 1) {
+    const cost = entryWindowCost(nextEntries[i]);
+    if (kept >= AI_WINDOW_MAX_ENTRIES) break;
+    if (kept > 0 && chars + cost > AI_WINDOW_MAX_CHARS) break;
+    chars += cost;
+    kept += 1;
+    start = i;
+  }
+  const entries = start === 0 ? nextEntries : nextEntries.slice(start);
+  const entryStart = prev.entryStart + start;
+  return {
+    ...next,
+    entries,
+    entryStart,
+    entryCount: entryStart + entries.length,
+    turnsCount: prev.turnsCount + Math.max(0, all.turns - before.turns),
+    stepsCount: prev.stepsCount + Math.max(0, all.steps - before.steps),
   };
 }
 
@@ -619,42 +692,134 @@ export function loadStoredConversation(
   }
 }
 
-export function serializeConversation(c: AIConversation): StoredConversation {
-  return {
-    id: c.id,
-    title: c.title,
-    entries: c.entries.map((e) => {
-      if (e.kind === "message") {
-        const out: AIMessageEntry = { id: e.id, kind: "message", role: e.role, content: e.content };
-        if (e.error) out.error = true;
-        if (e.stopped) out.stopped = true;
-        return out;
-      }
-      return { ...e, expanded: false };
-    }),
-    draft: c.draft,
-    usage: { ...c.usage },
-    chatProvider: c.chatProvider,
-    chatModel: c.chatModel,
-    agentSessionId: c.agentSessionId,
-    messages: c.messages.map((m) => ({
+export interface StoredConversationWindow {
+  id: string;
+  title: string;
+  entries: AIEntry[];
+  draft: string;
+  usage: AIUsageStat;
+  chatProvider: string;
+  chatModel: string;
+  agentSessionId: string;
+  createdAt: number;
+  updatedAt: number;
+  start: number;
+  end: number;
+  total: number;
+  turns: number;
+  steps: number;
+}
+
+/**
+ * Load one bounded window of a saved conversation. before < 0 means the newest
+ * entries; otherwise the window ends just before that absolute entry index.
+ * The backend decrypts that one conversation and sends back only this slice.
+ */
+export function loadStoredConversationWindow(
+  sid: string,
+  cid: string,
+  before = -1,
+  maxEntries = AI_WINDOW_MAX_ENTRIES,
+  maxBytes = AI_WINDOW_MAX_BYTES,
+): { window: StoredConversationWindow | null; error: string } {
+  try {
+    const raw = loadAIChatWindow(sid, cid, before, maxEntries, maxBytes) as unknown as string;
+    if (!raw || raw.trim() === "") return { window: null, error: "" };
+    const r = JSON.parse(raw) as Record<string, unknown>;
+    const id = String(r.id ?? "").trim();
+    if (!id) return { window: null, error: "" };
+    return {
+      window: {
+        id,
+        title: String(r.title ?? "").trim() || CONVERSATION_DEFAULT_TITLE,
+        entries: restoreEntries(r.entries),
+        draft: String(r.draft ?? ""),
+        usage: normalizeUsage(r.usage),
+        chatProvider: typeof r.chatProvider === "string" ? r.chatProvider.trim() : "",
+        chatModel: typeof r.chatModel === "string" ? r.chatModel.trim() : "",
+        agentSessionId: String(r.agentSessionId ?? ""),
+        createdAt: num(r.createdAt, Date.now()),
+        updatedAt: num(r.updatedAt, Date.now()),
+        start: Math.max(0, Math.floor(num(r.start, 0))),
+        end: Math.max(0, Math.floor(num(r.end, 0))),
+        total: Math.max(0, Math.floor(num(r.total, 0))),
+        turns: Math.max(0, Math.floor(num(r.turns, 0))),
+        steps: Math.max(0, Math.floor(num(r.steps, 0))),
+      },
+      error: "",
+    };
+  } catch (e) {
+    return { window: null, error: `读取本地 AI 对话失败：${errText(e)}` };
+  }
+}
+
+/** Load the full OpenAI-format model context only when a turn needs it. */
+export function loadStoredConversationMessages(
+  sid: string,
+  cid: string,
+): { messages: AIChatMessageData[]; error: string } {
+  try {
+    const raw = loadAIChatMessages(sid, cid) as unknown as string;
+    if (!raw || raw.trim() === "") return { messages: [], error: "" };
+    return { messages: normalizeMessages(JSON.parse(raw)), error: "" };
+  } catch (e) {
+    return { messages: [], error: `读取本地 AI 对话上下文失败：${errText(e)}` };
+  }
+}
+
+export interface AIConversationUpdate {
+  title?: string;
+  draft?: string;
+  usage?: AIUsageStat;
+  chatProvider?: string;
+  chatModel?: string;
+  agentSessionId?: string;
+  createdAt?: number;
+  updatedAt?: number;
+  entryStart?: number;
+  entries?: AIEntry[];
+  messages?: AIChatMessageData[];
+}
+
+function serializeEntryForStore(e: AIEntry): AIEntry {
+  if (e.kind === "message") {
+    const out: AIMessageEntry = { id: e.id, kind: "message", role: e.role, content: e.content };
+    if (e.error) out.error = true;
+    if (e.stopped) out.stopped = true;
+    return out;
+  }
+  return { ...e, expanded: false };
+}
+
+/**
+ * Merge one partial update into an encrypted conversation: the bounded entry
+ * tail (from entryStart), small metadata and optional model context. The
+ * backend preserves the unloaded entry prefix and untouched fields.
+ */
+export function persistConversationUpdate(sid: string, cid: string, patch: AIConversationUpdate): void {
+  const payload: Record<string, unknown> = {};
+  if (patch.title !== undefined) payload.title = patch.title;
+  if (patch.draft !== undefined) payload.draft = patch.draft;
+  if (patch.usage !== undefined) payload.usage = { ...patch.usage };
+  if (patch.chatProvider !== undefined) payload.chatProvider = patch.chatProvider;
+  if (patch.chatModel !== undefined) payload.chatModel = patch.chatModel;
+  if (patch.agentSessionId !== undefined) payload.agentSessionId = patch.agentSessionId;
+  if (patch.createdAt !== undefined) payload.createdAt = patch.createdAt;
+  if (patch.updatedAt !== undefined) payload.updatedAt = patch.updatedAt;
+  if (patch.entryStart !== undefined) payload.entryStart = patch.entryStart;
+  if (patch.entries !== undefined) payload.entries = patch.entries.map(serializeEntryForStore);
+  if (patch.messages !== undefined) {
+    payload.messages = patch.messages.map((m) => ({
       ...m,
       ...(m.toolCalls ? { toolCalls: m.toolCalls.map((t) => ({ ...t })) } : {}),
-    })),
-    createdAt: c.createdAt,
-    updatedAt: c.updatedAt,
-  };
+    }));
+  }
+  updateAIChatConversation(sid, cid, JSON.stringify(payload));
 }
 
 /** Conversations worth keeping on disk: only ones that already have a record. */
 export function persistableConversations(list: AIConversation[]): AIConversation[] {
-  return list.filter((c) => c.entries.length > 0);
-}
-
-/** Persist one changed conversation without touching other files. */
-export function persistConversation(sid: string, cid: string, conversation: StoredConversation): void {
-  const doc: StoredChats = { version: 1, sessions: { [sid]: [conversation] } };
-  saveAIChatConversation(sid, cid, JSON.stringify(doc));
+  return list.filter((c) => c.entryCount > 0);
 }
 
 export function removeStoredConversation(sid: string, cid: string): void {

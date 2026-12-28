@@ -451,7 +451,7 @@ function AICommandView(props: { entry: () => AICommandEntry; onToggle: () => voi
 
 // AI 回复按 GFM Markdown 渲染：标题、列表、表格、代码块、引用、链接等。
 // 颜色、间距与字号跟随 AI 面板的深色主题。
-const AI_MARKDOWN_STYLES = computed<TextViewStyles>(() => ({
+const AI_MARKDOWN_STYLES = computed<TextViewStyles>((): TextViewStyles => ({
   root: { fontFamily: FONT_UI, fontSize: 13, lineHeight: 21, color: C.textBody, gap: 8, selectionColor: C.accentLine },
   paragraph: {},
   heading: { fontWeight: 600, color: C.text, marginTop: 6, marginBottom: 0 },

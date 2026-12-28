@@ -304,11 +304,13 @@ test("tab context menu copies a tab and closes others, left tabs and right tabs"
   // Right-clicking the leftmost tab disables 关闭左侧 but keeps the rest.
   await app.rightClick("id:tab-tab-menu-a");
   await app.waitFor("id:tab-menu-copy");
-  expect(app.texts()).toContain("复制");
+  expect(app.texts()).toContain("复制会话");
+  expect(app.texts()).toContain("关闭当前");
   expect(app.texts()).toContain("关闭其它");
   expect(app.texts()).toContain("关闭左侧");
   expect(app.texts()).toContain("关闭右侧");
   expect(app.enabled("id:tab-menu-copy")).toBe(true);
+  expect(app.enabled("id:tab-menu-close-current")).toBe(true);
   expect(app.enabled("id:tab-menu-close-others")).toBe(true);
   expect(app.enabled("id:tab-menu-close-left")).toBe(false);
   expect(app.enabled("id:tab-menu-close-right")).toBe(true);
@@ -366,15 +368,16 @@ test("tab context menu copies a tab and closes others, left tabs and right tabs"
   await app.waitFor("id:tab-tab-menu-b-2", { state: "gone" });
   expect(app.shows("id:tab-tab-menu-b")).toBe(true);
 
-  // With a single tab left only 复制 stays enabled.
+  // With a single tab left 复制会话 and 关闭当前 stay enabled.
   await app.rightClick("id:tab-tab-menu-b");
   await app.waitFor("id:tab-menu-copy");
   expect(app.enabled("id:tab-menu-copy")).toBe(true);
+  expect(app.enabled("id:tab-menu-close-current")).toBe(true);
   expect(app.enabled("id:tab-menu-close-others")).toBe(false);
   expect(app.enabled("id:tab-menu-close-left")).toBe(false);
   expect(app.enabled("id:tab-menu-close-right")).toBe(false);
-  await app.keyboard.press("escape");
-  await app.waitFor("id:tab-menu-copy", { state: "gone" });
+  await app.press("id:tab-menu-close-current");
+  await app.waitFor("id:tab-tab-menu-b", { state: "gone" });
 });
 
 test("opening SFTP for a session without a stored password asks for one first", async () => {
@@ -1660,6 +1663,121 @@ test("AI history sorts by last conversation time and loads more in pages within 
   expect(reopened.shows("id:ai-session-load-more")).toBe(false);
 });
 
+test("AI long conversations keep a bounded transcript window and load older pages on demand", async () => {
+  const name = "ai-window-paging";
+  const app = await openWide();
+  await configureMockAI(app, "mock-tool");
+  await startMockSession(app, name);
+  await waitIdle(app);
+
+  // Seed one long saved conversation with 100 entries and the matching model
+  // context. The reopened app must decrypt only the newest bounded window.
+  const sid: string = loadSessions().find((s) => s.name === name)?.id ?? "";
+  const entries = Array.from({ length: 100 }, (_, i) => ({
+    id: `00000000-0000-4000-8000-${String(i + 1).padStart(12, "0")}`,
+    kind: "message",
+    role: i % 2 === 0 ? "user" : "assistant",
+    content: `long-message-${String(i).padStart(3, "0")}`,
+  }));
+  const messages = entries.map((e) => ({ role: e.role, content: e.content }));
+  const base = Date.now() - 60_000;
+  const docs = [
+    {
+      id: "00000000-0000-4000-8000-000000000201",
+      title: "window-long",
+      entries,
+      draft: "",
+      usage: { lastPrompt: 0, lastCompletion: 0, lastCached: 0, lastSystemPromptTokens: 0, lastToolDefinitionTokens: 0, tokPerSec: 0, totalPrompt: 0, totalCompletion: 0, totalCached: 0, totalSystemPromptTokens: 0, estimated: false },
+      chatProvider: "",
+      chatModel: "",
+      agentSessionId: "agent-window",
+      messages,
+      createdAt: base,
+      updatedAt: base + 1000,
+    },
+  ];
+  saveAIChats(JSON.stringify({ version: 1, sessions: { [sid]: docs } }));
+
+  const reopened = await openWide();
+  await reopened.waitFor(`id:session-${name}`);
+  await reopened.press(`id:session-${name}`);
+  await reopened.waitFor("id:ai-empty");
+  await reopened.press("id:ai-session-btn");
+  await reopened.waitFor("id:ai-session-menu");
+  await reopened.press("id:ai-session-item-1");
+  await reopened.waitFor("id:ai-session-menu", { state: "gone" });
+  await waitForText(reopened, "long-message-099");
+
+  // Only the newest 40 entries are resident/rendered; the full totals survive
+  // in the small metadata so stats stay accurate.
+  expect(hasText(reopened, "long-message-060")).toBe(true);
+  expect(hasText(reopened, "long-message-099")).toBe(true);
+  expect(hasText(reopened, "long-message-059")).toBe(false);
+  expect(hasText(reopened, "long-message-000")).toBe(false);
+  expect(reopened.shows("id:ai-load-older")).toBe(true);
+  expect(hasText(reopened, "加载更早消息（还有 60 条）")).toBe(true);
+  expect(hasText(reopened, "50 轮 0 步")).toBe(true);
+
+  // Scroll up and click: one earlier page (20..59) replaces the live view.
+  await reopened.scroll("id:ai-conversation-scroll", -5000);
+  await reopened.press("id:ai-load-older");
+  await reopened.waitFor("id:ai-history-status");
+  await waitForText(reopened, "long-message-020");
+  expect(hasText(reopened, "long-message-059")).toBe(true);
+  expect(hasText(reopened, "long-message-060")).toBe(false);
+  expect(hasText(reopened, "long-message-019")).toBe(false);
+  expect(hasText(reopened, "正在查看历史消息（第 21–60 条 / 共 100 条）")).toBe(true);
+  expect(reopened.shows("id:ai-back-to-latest")).toBe(true);
+  expect(hasText(reopened, "加载更早消息（还有 20 条）")).toBe(true);
+  expect(hasText(reopened, "50 轮 0 步")).toBe(true);
+
+  // The next page reaches the earliest entries; the older button disappears.
+  await reopened.press("id:ai-load-older");
+  await waitForText(reopened, "long-message-000");
+  expect(hasText(reopened, "long-message-019")).toBe(true);
+  expect(hasText(reopened, "long-message-020")).toBe(false);
+  expect(hasText(reopened, "正在查看历史消息（第 1–20 条 / 共 100 条）")).toBe(true);
+  expect(reopened.shows("id:ai-load-older")).toBe(false);
+  expect(reopened.shows("id:ai-history-earliest")).toBe(true);
+
+  // Returning to the latest conversation restores only the bounded live tail.
+  await reopened.press("id:ai-back-to-latest");
+  await reopened.waitUntil(() => reopened.shows("id:ai-conversation-scroll") && hasText(reopened, "long-message-099"));
+  expect(hasText(reopened, "long-message-060")).toBe(true);
+  expect(hasText(reopened, "long-message-059")).toBe(false);
+  expect(reopened.shows("id:ai-history-status")).toBe(false);
+  expect(reopened.shows("id:ai-history-earliest")).toBe(false);
+  expect(hasText(reopened, "加载更早消息（还有 60 条）")).toBe(true);
+
+  // Continuing the conversation sends the full model context, trims the live
+  // tail again, and merges new entries into the encrypted file without losing
+  // the unloaded prefix.
+  await reopened.press(`id:session-${name}`);
+  await reopened.press(`id:session-${name}`);
+  await reopened.waitFor(`id:tab-${name}`, { timeout: 8000 });
+  await reopened.waitFor("id:ai-empty");
+  await reopened.press("id:ai-session-btn");
+  await reopened.waitFor("id:ai-session-menu");
+  await reopened.press("id:ai-session-item-1");
+  await reopened.waitFor("id:ai-session-menu", { state: "gone" });
+  await waitForText(reopened, "long-message-099");
+  await reopened.type("id:ai-input", "after-window");
+  await reopened.press("id:ai-send");
+  await waitForText(reopened, "Mock 回复：after-window");
+  await waitIdle(reopened);
+  expect(hasText(reopened, "51 轮 0 步")).toBe(true);
+  expect(hasText(reopened, "long-message-000")).toBe(false);
+  expect(hasText(reopened, "加载更早消息（还有 62 条）")).toBe(true);
+  const raw = loadAIChats();
+  const saved = JSON.parse(raw).sessions?.[sid]?.find((c: any) => c.id === "00000000-0000-4000-8000-000000000201");
+  expect(saved.entries).toHaveLength(102);
+  expect(saved.entries[0].content).toBe("long-message-000");
+  expect(saved.entries[99].content).toBe("long-message-099");
+  expect(saved.entries[100].content).toBe("after-window");
+  expect(saved.messages).toHaveLength(102);
+  expect(saved.messages[100].content).toBe("after-window");
+});
+
 test("AI creates and writes a conversation only after its first record", async () => {
   const name = "ai-lazy-create";
   const app = await openWide();
@@ -1941,6 +2059,7 @@ test("AI dangerous commands require confirmation and never run when cancelled", 
   await app.press("id:ai-full-access");
   await sendAIMessage(app, "run-danger");
   await app.waitUntil(() => hasText(app, "删除命令已执行完成"), { timeout: 8000 });
+  await waitIdle(app);
   expect(app.shows("id:ai-confirm-dialog")).toBe(false);
   expect(app.shows("id:ai-confirm-ok")).toBe(false);
 

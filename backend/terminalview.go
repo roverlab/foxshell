@@ -163,7 +163,13 @@ func terminalMenuItemLeading(cx *core.Scope, action bterm.Action) core.Node {
 	default:
 		return nil
 	}
-	return ui.Icon(glyph, 14, ui.ColorsOf(cx).Muted)
+	return core.Icon{
+		SVGFunc: glyph,
+		Style:   core.Style{Width: core.Pt(14), Height: core.Pt(14)},
+		StyleFunc: func() core.Style {
+			return core.Style{Color: ui.ColorsOf(cx).Muted()}
+		},
+	}
 }
 
 // Render implements core.Node.

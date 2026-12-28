@@ -19,22 +19,25 @@ import {
 } from "xshell";
 import { toast } from "../toast";
 import {
+  AI_WINDOW_MAX_BYTES,
+  AI_WINDOW_MAX_ENTRIES,
+  applyEntryWindow,
   blankConversation,
   CONVERSATION_DEFAULT_TITLE,
   emptyEnv,
   errText,
   loadStoredChatIndex,
-  loadStoredConversation,
+  loadStoredConversationMessages,
+  loadStoredConversationWindow,
   makeConversationTitle,
   normalizeBlacklistEntries,
   normalizeChatSelection,
   normalizeEnv,
   normalizeProvider,
-  persistConversation,
+  persistConversationUpdate,
   readStoredAIConfig,
   removeStoredConversation,
   resolveChatSelection,
-  serializeConversation,
   type AIChatMessageData,
   type AIConfigData,
   type AIConfirmRequest,
@@ -46,7 +49,7 @@ import {
   type AIProviderData,
   type AIShellEnvData,
   type AIState,
-  type StoredConversation,
+  type StoredConversationWindow,
 } from "./model";
 
 export interface AIContext {
@@ -63,40 +66,44 @@ interface ViewState {
   activeId: string;
 }
 
-function rebuildMessages(entries: AIEntry[]): AIChatMessageData[] {
-  const out: AIChatMessageData[] = [];
-  for (const e of entries) {
-    if (e.kind !== "message") continue;
-    out.push({ role: e.role, content: e.content });
-  }
-  return out;
+interface AIHistoryPage {
+  viewId: string;
+  sessionId: string;
+  conversationId: string;
+  entries: AIEntry[];
+  start: number;
+  end: number;
+  total: number;
 }
 
-function restoredConversation(
-  stored: StoredConversation,
+function restoredConversationFromWindow(
+  win: StoredConversationWindow,
   fallback: { providerId: string; model: string },
 ): AIConversation {
-  const created = stored.createdAt || Date.now();
+  const created = win.createdAt || Date.now();
   const c = blankConversation(
-    stored.id,
-    stored.agentSessionId || aiNewAgentSession(),
+    win.id,
+    win.agentSessionId || aiNewAgentSession(),
     created,
     fallback.providerId,
     fallback.model,
   );
   // Conversations saved before per-conversation model binding adopt the
   // default that was active when the app loaded, then keep it independent.
-  if (stored.chatProvider !== "" && stored.chatModel !== "") {
-    c.chatProvider = stored.chatProvider;
-    c.chatModel = stored.chatModel;
+  if (win.chatProvider !== "" && win.chatModel !== "") {
+    c.chatProvider = win.chatProvider;
+    c.chatModel = win.chatModel;
   }
-  c.title = stored.title || CONVERSATION_DEFAULT_TITLE;
-  c.entries = stored.entries;
-  c.draft = stored.draft;
-  c.usage = stored.usage;
-  c.messages = stored.messages.length > 0 ? stored.messages : rebuildMessages(stored.entries);
+  c.title = win.title || CONVERSATION_DEFAULT_TITLE;
+  c.entries = win.entries;
+  c.entryStart = win.start;
+  c.entryCount = win.start + win.entries.length;
+  c.turnsCount = win.turns;
+  c.stepsCount = win.steps;
+  c.draft = win.draft;
+  c.usage = win.usage;
   c.createdAt = created;
-  c.updatedAt = stored.updatedAt || created;
+  c.updatedAt = win.updatedAt || created;
   return c;
 }
 
@@ -110,6 +117,9 @@ export function createAIController(ctx: AIContext): AIController {
   const fullAccessSig = signal(false);
   const confirmSig = signal<AIConfirmRequest | null>(null);
   const chatsSig = signal<Record<string, AIConversation[]>>({});
+  // A read-only older page loaded on demand while the resident conversation
+  // keeps its own bounded live tail. Only one page is held at a time.
+  const historySig = signal<AIHistoryPage | null>(null);
   // Lightweight per-session history metadata. Conversation content stays on
   // disk until a tab shows that conversation.
   const metasSig = signal<Record<string, ConversationMeta[]>>({});
@@ -125,6 +135,9 @@ export function createAIController(ctx: AIContext): AIController {
   const loadedSessions = new Set<string>();
   // Conversations whose content changed and still need to be written back.
   const dirtyConversations = new Set<string>();
+  // Full model context waiting to be persisted. It lives outside the reactive
+  // conversation state and is released as soon as it reaches the encrypted file.
+  const pendingMessages = new Map<string, AIChatMessageData[]>();
   let storeError = "";
   let lastPersistError = "";
   // Conversation id -> tab view that initiated its running turn. Used to keep
@@ -139,12 +152,13 @@ export function createAIController(ctx: AIContext): AIController {
 
   const memoryKey = (sid: string, cid: string): string => `${sid}:${cid}`;
 
-  const requestMemoryRelease = (): void => {
-    try {
-      releaseMemory();
-    } catch {
-      // Best effort: the runtime scavenger still returns freed pages later.
-    }
+  const clearHistory = (): void => {
+    if (historySig() === null) return;
+    historySig.set(null);
+  };
+
+  const rememberMessages = (sid: string, cid: string, msgs: AIChatMessageData[]): void => {
+    pendingMessages.set(memoryKey(sid, cid), msgs);
   };
 
   const rememberMeta = (sid: string, c: AIConversation): void => {
@@ -154,7 +168,7 @@ export function createAIController(ctx: AIContext): AIController {
       title: c.title || CONVERSATION_DEFAULT_TITLE,
       createdAt: c.createdAt,
       updatedAt: c.updatedAt,
-      entryCount: c.entries.length,
+      entryCount: c.entryCount,
     };
     const idx = current.findIndex((m) => m.id === c.id);
     if (idx >= 0) {
@@ -217,15 +231,15 @@ export function createAIController(ctx: AIContext): AIController {
   const ensureConversationLoaded = (sid: string, cid: string): AIConversation | null => {
     const resident = (chatsSig()[sid] ?? []).find((c) => c.id === cid);
     if (resident) return resident;
-    const loaded = loadStoredConversation(sid, cid);
+    const loaded = loadStoredConversationWindow(sid, cid, -1, AI_WINDOW_MAX_ENTRIES, AI_WINDOW_MAX_BYTES);
     if (loaded.error) {
       storeError = loaded.error;
       configErrorSig.set(loaded.error);
       return null;
     }
-    if (!loaded.conversation) return null;
-    const full = restoredConversation(loaded.conversation, launchSelection);
-    if (full.entries.length === 0) return null;
+    if (!loaded.window) return null;
+    const full = restoredConversationFromWindow(loaded.window, launchSelection);
+    if (full.entries.length === 0 && full.entryCount === 0) return null;
     const all = chatsSig();
     const list = all[sid] ?? [];
     chatsSig.set({ ...all, [sid]: [...list.filter((c) => c.id !== cid), full] });
@@ -248,13 +262,14 @@ export function createAIController(ctx: AIContext): AIController {
     ensureSessionChats(sid);
     const cur = configSig();
     const fresh = blankConversation(newUUID(), aiNewAgentSession(), Date.now(), cur.chatProvider, cur.chatModel);
+    clearHistory();
     pendingSig.set({ ...pendingSig(), [viewId]: fresh });
     viewsSig.set({ ...views, [viewId]: { sessionId: sid, activeId: fresh.id } });
     return fresh;
   };
 
   const persistNow = () => {
-    if (dirtyConversations.size === 0) return;
+    if (dirtyConversations.size === 0 && pendingMessages.size === 0) return;
     const chats = chatsSig();
     const completed: string[] = [];
     let failure = "";
@@ -263,12 +278,27 @@ export function createAIController(ctx: AIContext): AIController {
       const sid = key.slice(0, sep);
       const cid = key.slice(sep + 1);
       const conversation = (chats[sid] ?? []).find((c) => c.id === cid);
-      if (!conversation || conversation.entries.length === 0) {
+      if (!conversation || conversation.entryCount === 0) {
         completed.push(key);
         continue;
       }
       try {
-        persistConversation(sid, cid, serializeConversation(conversation));
+        const patch: Parameters<typeof persistConversationUpdate>[2] = {
+          title: conversation.title,
+          draft: conversation.draft,
+          usage: conversation.usage,
+          chatProvider: conversation.chatProvider,
+          chatModel: conversation.chatModel,
+          agentSessionId: conversation.agentSessionId,
+          createdAt: conversation.createdAt,
+          updatedAt: conversation.updatedAt,
+          entryStart: conversation.entryStart,
+          entries: conversation.entries,
+        };
+        const msgs = pendingMessages.get(key);
+        if (msgs) patch.messages = msgs;
+        persistConversationUpdate(sid, cid, patch);
+        if (msgs) pendingMessages.delete(key);
         rememberMeta(sid, conversation);
         completed.push(key);
       } catch (e) {
@@ -277,6 +307,21 @@ export function createAIController(ctx: AIContext): AIController {
       }
     }
     for (const key of completed) dirtyConversations.delete(key);
+    if (failure === "") {
+      for (const key of Array.from(pendingMessages.keys())) {
+        const sep = key.indexOf(":");
+        const sid = key.slice(0, sep);
+        const cid = key.slice(sep + 1);
+        const msgs = pendingMessages.get(key) ?? [];
+        try {
+          persistConversationUpdate(sid, cid, { messages: msgs });
+          pendingMessages.delete(key);
+        } catch (e) {
+          failure = errText(e);
+          break;
+        }
+      }
+    }
     if (failure === "") {
       lastPersistError = "";
     } else if (failure !== lastPersistError) {
@@ -289,6 +334,14 @@ export function createAIController(ctx: AIContext): AIController {
     const list = chatsSig()[sid];
     if (!list) return null;
     return list.find((c) => c.id === cid) ?? null;
+  };
+
+  // Apply a changed entry list through the bounded-window helper so every
+  // patch path (send, stream, tool cards, expand toggle) stays bounded and
+  // keeps entryStart/entryCount/stat totals consistent.
+  const stabilizeConversation = (prev: AIConversation, next: AIConversation): AIConversation => {
+    if (next === prev || next.entries === prev.entries) return next;
+    return applyEntryWindow(prev, next);
   };
 
   const patchConversation = (
@@ -304,9 +357,9 @@ export function createAIController(ctx: AIContext): AIController {
     for (const viewId of Object.keys(pendingNow)) {
       const pending = pendingNow[viewId];
       if (pending.id !== cid) continue;
-      const updated = fn(pending);
+      const updated = stabilizeConversation(pending, fn(pending));
       if (updated === pending) return updated;
-      if (updated.entries.length === 0) {
+      if (updated.entryCount === 0 || updated.entries.length === 0) {
         pendingSig.set({ ...pendingNow, [viewId]: updated });
         return updated;
       }
@@ -324,7 +377,7 @@ export function createAIController(ctx: AIContext): AIController {
     if (!list) return null;
     const idx = list.findIndex((c) => c.id === cid);
     if (idx < 0) return null;
-    const updated = fn(list[idx]);
+    const updated = stabilizeConversation(list[idx], fn(list[idx]));
     if (updated === list[idx]) return updated;
     const conversations = list.slice();
     conversations[idx] = updated;
@@ -360,6 +413,71 @@ export function createAIController(ctx: AIContext): AIController {
     return (chatsSig()[sid] ?? []).find((c) => c.id === view.activeId) ?? null;
   };
 
+  const activeHistoryPage = (): AIHistoryPage | null => {
+    const page = historySig();
+    if (!page) return null;
+    if (page.viewId !== ctx.viewId() || page.sessionId !== ctx.sessionId()) return null;
+    const active = activeConversation();
+    if (!active || active.id !== page.conversationId) return null;
+    return page;
+  };
+
+  const displayedWindow = (
+    active: AIConversation,
+  ): { entries: AIEntry[]; start: number; end: number; total: number; browsing: boolean } => {
+    const page = activeHistoryPage();
+    if (page) {
+      return {
+        entries: page.entries,
+        start: page.start,
+        end: page.end,
+        total: Math.max(page.total, active.entryCount),
+        browsing: true,
+      };
+    }
+    return {
+      entries: active.entries,
+      start: active.entryStart,
+      end: active.entryStart + active.entries.length,
+      total: Math.max(active.entryCount, active.entryStart + active.entries.length),
+      browsing: false,
+    };
+  };
+
+  // Load one bounded page immediately before the currently displayed window.
+  // Older pages replace the previous history page, so browsing never grows the
+  // resident transcript beyond the live tail plus one page.
+  const loadOlder = (): void => {
+    const sid = ctx.sessionId();
+    const viewId = ctx.viewId();
+    const active = activeConversation();
+    if (!sid || !viewId || !active) return;
+    const shown = displayedWindow(active);
+    if (shown.start <= 0) return;
+    const loaded = loadStoredConversationWindow(sid, active.id, shown.start, AI_WINDOW_MAX_ENTRIES, AI_WINDOW_MAX_BYTES);
+    if (loaded.error) {
+      toast.show(loaded.error, "error");
+      return;
+    }
+    if (!loaded.window || loaded.window.entries.length === 0) {
+      toast.show("没有更早的消息了", "info");
+      return;
+    }
+    historySig.set({
+      viewId,
+      sessionId: sid,
+      conversationId: active.id,
+      entries: loaded.window.entries,
+      start: loaded.window.start,
+      end: loaded.window.end,
+      total: Math.max(loaded.window.total, active.entryCount),
+    });
+  };
+
+  const backToLatest = (): void => {
+    clearHistory();
+  };
+
   // History shared by all tabs of a saved session, minus conversations that
   // are currently active in another tab or still running there. Only
   // conversations with records exist here; blank composers stay in memory.
@@ -368,7 +486,7 @@ export function createAIController(ctx: AIContext): AIController {
     const views = viewsSig();
     const out: AIConversation[] = [];
     for (const c of conversations) {
-      if (c.entries.length === 0 && (c.storedEntryCount ?? 0) === 0) continue;
+      if (c.entryCount === 0 && (c.storedEntryCount ?? 0) === 0) continue;
       let activeElsewhere = false;
       for (const otherId of Object.keys(views)) {
         if (otherId === viewId) continue;
@@ -409,7 +527,6 @@ export function createAIController(ctx: AIContext): AIController {
     if (remaining.length > 0) next[sid] = remaining;
     else delete next[sid];
     chatsSig.set(next);
-    requestMemoryRelease();
   };
 
   // ---- Environment ---------------------------------------------------------
@@ -541,16 +658,27 @@ export function createAIController(ctx: AIContext): AIController {
     }
     ensureView(viewId, sid);
     const active = activeConversation();
-    if (active && active.entries.length === 0) {
+    if (active && active.entryCount === 0) {
       toast.show("当前已是新对话", "info");
       return;
     }
+    clearHistory();
     const id = newUUID();
     const cur = configSig();
     const fresh = blankConversation(id, aiNewAgentSession(), Date.now(), cur.chatProvider, cur.chatModel);
     pendingSig.set({ ...pendingSig(), [viewId]: fresh });
     viewsSig.set({ ...viewsSig(), [viewId]: { sessionId: sid, activeId: fresh.id } });
     unloadDormantConversations(sid);
+    // A running turn keeps its conversation resident on purpose; otherwise the
+    // previous conversation/pending composer are now unreachable. Release their
+    // pages after the new conversation has painted.
+    if (!(chatsSig()[sid] ?? []).some((c) => c.busy)) {
+      try {
+        releaseMemory();
+      } catch {
+        // Best effort: Go can still collect the objects on its later GC cycles.
+      }
+    }
     toast.show("已新建对话");
   };
 
@@ -565,6 +693,7 @@ export function createAIController(ctx: AIContext): AIController {
     // offered as shared history and cannot be taken over.
     if (!visibleConversations(viewId, sid).some((c) => c.id === id)) return;
     if (!ensureConversationLoaded(sid, id)) return;
+    clearHistory();
     const pending = pendingSig();
     if (pending[viewId]) {
       const rest = { ...pending };
@@ -599,6 +728,8 @@ export function createAIController(ctx: AIContext): AIController {
     cancelConfirms((req) => req.sessionId === sid && req.conversationId === id);
     stopConversationRuntime(target);
     turnOrigins.delete(id);
+    pendingMessages.delete(memoryKey(sid, id));
+    if (activeHistoryPage()?.conversationId === id) clearHistory();
     try {
       removeStoredConversation(sid, id);
     } catch (e) {
@@ -632,6 +763,17 @@ export function createAIController(ctx: AIContext): AIController {
     const sid = ctx.sessionId();
     const active = activeConversation();
     if (!sid || !active) return;
+    const page = activeHistoryPage();
+    if (page) {
+      let changed = false;
+      const entries = page.entries.map((e) => {
+        if (e.id !== entryId || e.kind !== "command") return e;
+        changed = true;
+        return { ...e, expanded: !e.expanded };
+      });
+      if (changed) historySig.set({ ...page, entries });
+      return;
+    }
     patchEntry(
       sid,
       active.id,
@@ -928,6 +1070,7 @@ export function createAIController(ctx: AIContext): AIController {
           return;
         }
         msgs.push({ role: "assistant", content });
+        rememberMessages(sid, cid, msgs);
         patchConversation(
           sid,
           cid,
@@ -936,7 +1079,6 @@ export function createAIController(ctx: AIContext): AIController {
             busy: false,
             phase: "",
             updatedAt: Date.now(),
-            messages: msgs,
           }),
           true,
         );
@@ -944,7 +1086,7 @@ export function createAIController(ctx: AIContext): AIController {
       }
 
       msgs.push({ role: "assistant", content, toolCalls: calls });
-      patchConversation(sid, cid, (c) => ({ ...c, messages: msgs }), false);
+      rememberMessages(sid, cid, msgs);
 
       let stopped = false;
       for (let i = 0; i < calls.length; i += 1) {
@@ -952,12 +1094,14 @@ export function createAIController(ctx: AIContext): AIController {
         const callId = call.id || `call_${i + 1}`;
         if (stopped) {
           msgs.push({ role: "tool", toolCallId: callId, toolName: call.name, content: "命令已停止，未执行。" });
+          rememberMessages(sid, cid, msgs);
           continue;
         }
         if (!turnCurrent(sid, cid, tabId)) return;
         if (call.name !== "run_shell_command") {
           appendMessage(sid, cid, "assistant", `AI 请求了不支持的工具：${call.name}`, { error: true });
           msgs.push({ role: "tool", toolCallId: callId, toolName: call.name, content: `未知工具：${call.name}` });
+          rememberMessages(sid, cid, msgs);
           continue;
         }
         let command = "";
@@ -973,6 +1117,7 @@ export function createAIController(ctx: AIContext): AIController {
           const msg = parseError || "命令为空，未执行。";
           appendMessage(sid, cid, "assistant", `AI 工具调用无效：${msg}`, { error: true });
           msgs.push({ role: "tool", toolCallId: callId, toolName: call.name, content: `工具调用无效：${msg}` });
+          rememberMessages(sid, cid, msgs);
           continue;
         }
 
@@ -1028,6 +1173,7 @@ export function createAIController(ctx: AIContext): AIController {
               true,
             );
             msgs.push({ role: "tool", toolCallId: callId, toolName: call.name, content: "用户拒绝执行该命令，未执行。" });
+            rememberMessages(sid, cid, msgs);
             patchConversation(sid, cid, (c) => ({ ...c, phase: "AI 正在继续思考…" }), false);
             continue;
           }
@@ -1058,6 +1204,13 @@ export function createAIController(ctx: AIContext): AIController {
         if (curAfterExec.execId !== execId) return;
 
         if (isStopped) {
+          msgs.push({
+            role: "tool",
+            toolCallId: callId,
+            toolName: call.name,
+            content: "命令已被用户停止。\n输出:\n" + (out || "(无输出)"),
+          });
+          rememberMessages(sid, cid, msgs);
           patchConversation(
             sid,
             cid,
@@ -1074,12 +1227,6 @@ export function createAIController(ctx: AIContext): AIController {
             }),
             true,
           );
-          msgs.push({
-            role: "tool",
-            toolCallId: callId,
-            toolName: call.name,
-            content: "命令已被用户停止。\n输出:\n" + (out || "(无输出)"),
-          });
           stopped = true;
           continue;
         }
@@ -1090,6 +1237,13 @@ export function createAIController(ctx: AIContext): AIController {
           const prev = envs[tabId];
           if (prev) envsSig.set({ ...envs, [tabId]: { ...prev, cwd: newCwd } });
         }
+        msgs.push({
+          role: "tool",
+          toolCallId: callId,
+          toolName: call.name,
+          content: formatToolResult(command, out, exitCode, newCwd),
+        });
+        rememberMessages(sid, cid, msgs);
         patchConversation(
           sid,
           cid,
@@ -1097,7 +1251,6 @@ export function createAIController(ctx: AIContext): AIController {
             ...c,
             execId: "",
             updatedAt: Date.now(),
-            messages: msgs,
             entries: c.entries.map((e) =>
               e.id === entryId && e.kind === "command"
                 ? { ...e, status: ok ? "done" : "failed", output: out, exitCode, expanded: false }
@@ -1106,12 +1259,6 @@ export function createAIController(ctx: AIContext): AIController {
           }),
           true,
         );
-        msgs.push({
-          role: "tool",
-          toolCallId: callId,
-          toolName: call.name,
-          content: formatToolResult(command, out, exitCode, newCwd),
-        });
       }
 
       if (stopped) {
@@ -1149,9 +1296,10 @@ export function createAIController(ctx: AIContext): AIController {
     if (active.busy) return;
     const tabId = ctx.execTabId(sid);
     if (!tabId) return;
+    clearHistory();
 
     const title =
-      active.entries.length === 0 || active.title === CONVERSATION_DEFAULT_TITLE
+      active.entryCount === 0 || active.title === CONVERSATION_DEFAULT_TITLE
         ? makeConversationTitle(text)
         : active.title;
     const sel = resolveChatSelection(configSig(), active.chatProvider, active.chatModel);
@@ -1182,12 +1330,21 @@ export function createAIController(ctx: AIContext): AIController {
       return;
     }
 
-    const msgs = active.messages.slice();
+    const loadedMessages =
+      active.entryCount > 0
+        ? loadStoredConversationMessages(sid, cid)
+        : { messages: [] as AIChatMessageData[], error: "" };
+    if (loadedMessages.error) {
+      toast.show(loadedMessages.error, "error");
+      return;
+    }
+    const msgs = loadedMessages.messages.slice();
     msgs.push({ role: "user", content: text });
     let agentSessionId = active.agentSessionId;
     if (!agentSessionId) {
       agentSessionId = aiNewAgentSession();
     }
+    rememberMessages(sid, cid, msgs);
     patchConversation(
       sid,
       cid,
@@ -1195,7 +1352,6 @@ export function createAIController(ctx: AIContext): AIController {
         ...c,
         title,
         draft: "",
-        messages: msgs,
         agentSessionId,
         busy: true,
         phase: "正在准备请求…",
@@ -1209,6 +1365,10 @@ export function createAIController(ctx: AIContext): AIController {
     );
     turnOrigins.set(cid, viewId);
     await runTurn(sid, cid, tabId, sel.provider, sel.model, msgs, agentSessionId);
+    // The turn closure owns the full model context; once the turn is over it
+    // must not stay referenced by the idle conversation in interface memory.
+    persistNow();
+    if (!findConversation(sid, cid)?.busy) pendingMessages.delete(memoryKey(sid, cid));
   };
 
   const stop = () => {
@@ -1253,6 +1413,7 @@ export function createAIController(ctx: AIContext): AIController {
     const nextViews = { ...views };
     delete nextViews[viewId];
     viewsSig.set(nextViews);
+    if (historySig()?.viewId === viewId) clearHistory();
     if (changed) {
       chatsSig.set({ ...all, [sid]: conversations });
       persistNow();
@@ -1273,25 +1434,25 @@ export function createAIController(ctx: AIContext): AIController {
     for (const key of dirtyConversations) {
       if (key.startsWith(sid + ":")) return;
     }
+    if (historySig()?.sessionId === sid) clearHistory();
+    for (const key of Array.from(pendingMessages.keys())) {
+      if (key.startsWith(sid + ":")) pendingMessages.delete(key);
+    }
     const all = chatsSig();
     const metas = metasSig();
-    let released = false;
     if (sid in all) {
       const list = all[sid] ?? [];
       for (const c of list) turnOrigins.delete(c.id);
       const next = { ...all };
       delete next[sid];
       chatsSig.set(next);
-      released = true;
     }
     if (sid in metas) {
       const nextMetas = { ...metas };
       delete nextMetas[sid];
       metasSig.set(nextMetas);
-      released = true;
     }
     loadedSessions.delete(sid);
-    if (released) requestMemoryRelease();
   };
 
   // A virtual "browse:<session>" scope only exists while no tab of that saved
@@ -1300,6 +1461,8 @@ export function createAIController(ctx: AIContext): AIController {
   const activateView = () => {
     const sid = ctx.sessionId();
     const viewId = ctx.viewId();
+    const page = historySig();
+    if (page && (page.sessionId !== sid || page.viewId !== viewId)) clearHistory();
     if (currentViewId !== "" && currentViewId !== viewId && currentViewId.indexOf("browse:") === 0) {
       dropTab(currentViewId);
     }
@@ -1350,7 +1513,19 @@ export function createAIController(ctx: AIContext): AIController {
     input: () => activeConversation()?.draft ?? "",
     activeTabId,
     sessionId: () => ctx.sessionId(),
-    entries: () => activeConversation()?.entries ?? [],
+    entries: () => {
+      const active = activeConversation();
+      if (!active) return [];
+      return displayedWindow(active).entries;
+    },
+    windowInfo: () => {
+      const active = activeConversation();
+      if (!active) return { start: 0, end: 0, total: 0, browsing: false };
+      const shown = displayedWindow(active);
+      return { start: shown.start, end: shown.end, total: shown.total, browsing: shown.browsing };
+    },
+    loadOlder,
+    backToLatest,
     activeState,
     activeConversationId: () => activeConversation()?.id ?? "",
     conversations: () => {
