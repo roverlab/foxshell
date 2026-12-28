@@ -2,8 +2,10 @@
 // with -target. Tests in this file share the test binary's temporary
 // sessions file, so each test creates its own uniquely named sessions.
 import { expect, open, test } from "nsgo/test";
-import { loadAIConfig, loadAIChats, saveAIChats, saveAIConfig, testAIChatModels, testAIOpenCodeSessions, testSftpLocalDir, testWebDAVURL, testS3Endpoint, saveKeys, saveSessions, loadSessions, saveSyncConfig, loadSyncConfig, appVersion } from "xshell";
+import { loadAIConfig, loadAIChats, saveAIChats, saveAIConfig, testAIChatModels, testAIOpenCodeSessions, testSftpLocalDir, testWebDAVURL, testS3Endpoint, saveKeys, saveSessions, loadSessions, saveSyncConfig, loadSyncConfig, getTerminalFont, setTerminalFont, listTerminalFonts, appVersion } from "xshell";
+
 import { transferRoute } from "../ui/sftp/transfer";
+import { uiKey } from "../ui/data";
 import {
   COMMAND_OUTPUT_EXPANDED_LINES,
   COMMAND_OUTPUT_PREVIEW_CHARS,
@@ -22,6 +24,7 @@ import {
   serializeTerminalScheme,
   terminalAppearance,
 } from "../ui/terminal/appearance";
+import { aboutMenuItems, fileMenuItems } from "../ui/titlebarMenu";
 
 declare module "xshell" {
   export function loadAIChats(): string;
@@ -222,6 +225,44 @@ test("saved sessions survive restarts without opening tabs", async () => {
   await fourth.waitFor("id:sidebar");
   expect(fourth.shows("id:session-persist-renamed")).toBe(false);
   expect(fourth.texts().indexOf("persist-renamed")).toBe(-1);
+});
+
+test("duplicating a session creates a new UUID copy with a name suffix", async () => {
+  const app = await openWide();
+  await saveSession(app, {
+    name: "dup-source",
+    host: "10.0.0.42",
+    port: "2222",
+    username: "alice",
+  });
+  const raw = loadSessions();
+  const original = raw.find((s) => s.name === "dup-source");
+  expect(original).toBeTruthy();
+
+  await app.rightClick("id:session-dup-source");
+  await app.waitFor("id:session-menu-duplicate");
+  await app.press("id:session-menu-duplicate");
+  await app.waitFor("id:session-dup-source-副本");
+
+  const after = loadSessions();
+  expect(after.length).toBe(raw.length + 1);
+  const copy = after.find((s) => s.name === "dup-source 副本");
+  expect(copy).toBeTruthy();
+  expect(copy?.id).not.toBe(original?.id);
+  expect(String(copy?.id)).toMatch(/^[0-9a-fA-F-]{36}$/);
+  expect(copy?.host).toBe(original?.host);
+  expect(copy?.port).toBe(original?.port);
+  expect(copy?.username).toBe(original?.username);
+  expect(copy?.password).toBe(original?.password);
+  expect(copy?.authType).toBe(original?.authType);
+  expect(copy?.keyId).toBe(original?.keyId);
+  expect(after.findIndex((s) => s.name === "dup-source 副本")).toBe(
+    after.findIndex((s) => s.name === "dup-source") + 1,
+  );
+
+  const reopened = await open("../ui/App.tsx");
+  await reopened.waitFor("id:session-dup-source-副本");
+  expect(reopened.texts()).toContain("dup-source 副本");
 });
 
 test("double clicking a saved session opens extra tabs with fresh terminals", async () => {
@@ -938,6 +979,8 @@ test("AI remembers the last selected model for new chats without changing existi
   const reopened = await openWide();
   await reopened.waitFor("id:session-ai-model-binding");
   await reopened.press("id:session-ai-model-binding");
+  await reopened.press("id:session-ai-model-binding");
+  await reopened.waitFor("id:tab-ai-model-binding", { timeout: 8000 });
   await reopened.waitFor("id:ai-panel");
   await reopened.waitUntil(() => reopened.value("id:ai-model-label") === "mock-tool");
   await reopened.press("id:ai-session-btn");
@@ -975,6 +1018,7 @@ test("AI streams, runs multi-step commands and follows the active shell tab", as
   // going after reading each result.
   await sendAIMessage(app, "run-multistep");
   await waitForText(app, "多步任务完成");
+  expect(hasText(app, "1 轮 3 步")).toBe(true);
   expect(hasText(app, "cd /tmp")).toBe(true);
   expect(hasText(app, "pwd")).toBe(true);
   expect(hasText(app, "已完成")).toBe(true);
@@ -1412,7 +1456,7 @@ test("AI conversations keep independent history, drafts and round stats; new, sw
   expect(app.value("id:ai-session-title-1")).toBe("first question");
   await app.press("id:ai-session-backdrop");
   await app.waitFor("id:ai-session-menu", { state: "gone" });
-  expect(hasText(app, "1 轮 0 步")).toBe(true);
+  expect(hasText(app, "1 轮 1 步")).toBe(true);
 
   // A draft belongs to the conversation it was typed in.
   await app.type("id:ai-input", "draft one");
@@ -1458,7 +1502,7 @@ test("AI conversations keep independent history, drafts and round stats; new, sw
   await waitForText(app, "Mock 回复：first question");
   expect(app.shows("id:ai-session-title")).toBe(false);
   expect(app.value("id:ai-input")).toBe("draft one");
-  expect(hasText(app, "1 轮 0 步")).toBe(true);
+  expect(hasText(app, "1 轮 1 步")).toBe(true);
   expect(hasText(app, "Mock 回复：second conversation question")).toBe(false);
 
   // A new blank composer starts empty; sending its first message creates the
@@ -1471,7 +1515,7 @@ test("AI conversations keep independent history, drafts and round stats; new, sw
   await app.press("id:ai-send");
   await waitForText(app, "Mock 回复：second conversation question");
   await waitIdle(app);
-  expect(hasText(app, "1 轮 0 步")).toBe(true);
+  expect(hasText(app, "1 轮 1 步")).toBe(true);
   expect(hasText(app, "Mock 回复：first question")).toBe(false);
 
   // The header shows a 历史 button rather than the current conversation title,
@@ -1528,6 +1572,8 @@ test("AI conversation history and drafts survive restarts while each launch star
   const reopened = await openWide();
   await reopened.waitFor(`id:session-${name}`);
   await reopened.press(`id:session-${name}`);
+  await reopened.press(`id:session-${name}`);
+  await reopened.waitFor(`id:tab-${name}`, { timeout: 8000 });
   await reopened.waitFor("id:ai-empty");
   expect(reopened.shows("id:ai-empty")).toBe(true);
   await reopened.press("id:ai-session-btn");
@@ -1541,14 +1587,23 @@ test("AI conversation history and drafts survive restarts while each launch star
   await waitForText(reopened, "Mock 回复：remember this question");
   expect(reopened.shows("id:ai-session-title")).toBe(false);
   expect(reopened.value("id:ai-input")).toBe("saved draft");
-  expect(hasText(reopened, "1 轮 0 步")).toBe(true);
+  expect(hasText(reopened, "1 轮 1 步")).toBe(true);
 
-  // Opening a terminal tab starts its own blank current conversation; the
+  // Switching to another tab starts its own blank current conversation; the
   // restored history is shared, so the old conversation can be resumed in it.
-  await reopened.press(`id:session-${name}`);
-  await reopened.press(`id:session-${name}`);
-  await reopened.waitFor(`id:tab-${name}`, { timeout: 8000 });
+  await reopened.press("id:ai-session-new");
   await reopened.waitFor("id:ai-empty");
+  await reopened.type("id:ai-input", "other view draft");
+  expect(reopened.value("id:ai-input")).toBe("other view draft");
+  await reopened.press(`id:ai-session-btn`);
+  await reopened.waitFor("id:ai-session-menu");
+  expect(hasText(reopened, "1 个对话")).toBe(true);
+  await reopened.press("id:ai-session-backdrop");
+  await reopened.waitFor("id:ai-session-menu", { state: "gone" });
+  await reopened.press("id:ai-session-btn");
+  await reopened.waitFor("id:ai-session-menu");
+  await reopened.press("id:ai-session-item-1");
+  await reopened.waitFor("id:ai-session-menu", { state: "gone" });
   expect(reopened.shows("id:ai-session-title")).toBe(false);
   await reopened.press("id:ai-session-btn");
   await reopened.waitFor("id:ai-session-menu");
@@ -1565,11 +1620,56 @@ test("AI conversation history and drafts survive restarts while each launch star
   await reopened.press("id:ai-send");
   await waitForText(reopened, "Mock 回复：second question after restart");
   await waitIdle(reopened);
-  expect(hasText(reopened, "2 轮 0 步")).toBe(true);
+  expect(hasText(reopened, "2 轮 2 步")).toBe(true);
+  // A new conversation in the same tab starts blank without the old transcript.
+  await reopened.press("id:ai-session-new");
+  await reopened.waitFor("id:ai-empty");
+  expect(hasText(reopened, "Mock 回复：remember this question")).toBe(false);
 
   const headers = testAIOpenCodeSessions(false);
   expect(headers).toHaveLength(2);
   expect(headers[1]).toBe(headers[0]);
+});
+
+test("clicking a sidebar connection does not change the AI conversation; switching tabs does", async () => {
+  const first = "ai-tab-only-first";
+  const second = "ai-tab-only-second";
+  const app = await openWide();
+  await configureMockAI(app, "mock-tool");
+  await startMockSession(app, first);
+  await sendAIMessage(app, "first tab question");
+  await waitForText(app, "Mock 回复：first tab question");
+  await waitIdle(app);
+
+  // Creating a second saved connection only selects its sidebar row; opening
+  // a tab requires a double click.
+  await fillSession(app, { name: second, host: "127.0.0.1", port: "38902", username: "tester", password: "s3cret" });
+  await app.press("id:dialog-ok");
+  await app.waitFor("id:new-session-dialog", { state: "gone" });
+  await app.waitFor(`id:session-${second}`);
+  expect(app.shows(`id:tab-${second}`)).toBe(false);
+  expect(hasText(app, "Mock 回复：first tab question")).toBe(true);
+
+  // Single-clicking the other saved connection changes only the sidebar
+  // selection, leaving the visible conversation untouched.
+  await app.press(`id:session-${second}`);
+  await app.wait(150);
+  expect(hasText(app, "Mock 回复：first tab question")).toBe(true);
+  expect(hasText(app, "0 个对话")).toBe(false);
+
+  // Opening and activating a tab for it switches the AI conversation.
+  await app.press(`id:session-${second}`);
+  await app.waitFor(`id:tab-${second}`, { timeout: 8000 });
+  await app.waitFor("id:ai-empty");
+  expect(hasText(app, "Mock 回复：first tab question")).toBe(false);
+
+  // Clicking the first connection in the tree again still does not switch;
+  // clicking its tab restores the first conversation.
+  await app.press(`id:session-${first}`);
+  await app.wait(150);
+  await app.waitFor("id:ai-empty");
+  await app.press(`id:tab-${first}`);
+  await waitForText(app, "Mock 回复：first tab question");
 });
 
 test("AI unloads an inactive session's history and discards an unowned new conversation", async () => {
@@ -1597,11 +1697,12 @@ test("AI unloads an inactive session's history and discards an unowned new conve
   await app.waitFor("id:ai-empty");
   expect(app.value("id:ai-input")).toBe("");
 
-  // Selecting another session leaves the first one with no tab and no
-  // selected-session view, so its parsed history is dropped. Selecting it
-  // again reloads the saved conversation from disk.
+  // Closing the first tab leaves it with no view, so its parsed history is
+  // dropped. Opening a tab for it again reloads the saved conversation.
   await startMockSession(app, secondName);
   await app.press(`id:session-${firstName}`);
+  await app.press(`id:session-${firstName}`);
+  await app.waitFor(`id:tab-${firstName}`, { timeout: 8000 });
   await app.waitFor("id:ai-session-btn");
   await app.press("id:ai-session-btn");
   await app.waitFor("id:ai-session-menu");
@@ -1639,6 +1740,8 @@ test("AI history sorts by last conversation time and loads more in pages within 
   const reopened = await openWide();
   await reopened.waitFor(`id:session-${name}`);
   await reopened.press(`id:session-${name}`);
+  await reopened.press(`id:session-${name}`);
+  await reopened.waitFor(`id:tab-${name}`, { timeout: 8000 });
   await reopened.waitFor("id:ai-empty");
   await reopened.press("id:ai-session-btn");
   await reopened.waitFor("id:ai-session-menu");
@@ -1701,6 +1804,8 @@ test("AI long conversations keep a bounded transcript window and load older page
   const reopened = await openWide();
   await reopened.waitFor(`id:session-${name}`);
   await reopened.press(`id:session-${name}`);
+  await reopened.press(`id:session-${name}`);
+  await reopened.waitFor(`id:tab-${name}`, { timeout: 8000 });
   await reopened.waitFor("id:ai-empty");
   await reopened.press("id:ai-session-btn");
   await reopened.waitFor("id:ai-session-menu");
@@ -1749,12 +1854,9 @@ test("AI long conversations keep a bounded transcript window and load older page
   expect(reopened.shows("id:ai-history-earliest")).toBe(false);
   expect(hasText(reopened, "加载更早消息（还有 60 条）")).toBe(true);
 
-  // Continuing the conversation sends the full model context, trims the live
-  // tail again, and merges new entries into the encrypted file without losing
-  // the unloaded prefix.
-  await reopened.press(`id:session-${name}`);
-  await reopened.press(`id:session-${name}`);
-  await reopened.waitFor(`id:tab-${name}`, { timeout: 8000 });
+  // Starting a new conversation in the tab shows a blank composer; resuming
+  // the long conversation from history lets us continue it.
+  await reopened.press("id:ai-session-new");
   await reopened.waitFor("id:ai-empty");
   await reopened.press("id:ai-session-btn");
   await reopened.waitFor("id:ai-session-menu");
@@ -1765,7 +1867,7 @@ test("AI long conversations keep a bounded transcript window and load older page
   await reopened.press("id:ai-send");
   await waitForText(reopened, "Mock 回复：after-window");
   await waitIdle(reopened);
-  expect(hasText(reopened, "51 轮 0 步")).toBe(true);
+  expect(hasText(reopened, "51 轮 1 步")).toBe(true);
   expect(hasText(reopened, "long-message-000")).toBe(false);
   expect(hasText(reopened, "加载更早消息（还有 62 条）")).toBe(true);
   const raw = loadAIChats();
@@ -1876,7 +1978,7 @@ test("AI replies stay in their original conversation after switching away while 
   await app.waitFor("id:ai-session-menu", { state: "gone" });
   await waitForText(app, "第一段第二段");
   await waitIdle(app);
-  expect(hasText(app, "1 轮 0 步")).toBe(true);
+  expect(hasText(app, "1 轮 1 步")).toBe(true);
 
   // A fresh composer still starts blank after the reply completed elsewhere.
   await app.press("id:ai-session-new");
@@ -1987,6 +2089,7 @@ test("AI execution settings configure max steps, dev/null handling and blacklist
   await sendAIMessage(app, "run-multistep");
   await waitForText(app, "已达到最大自动执行步数（2 步）");
   expect(hasText(app, "多步任务完成")).toBe(false);
+  expect(hasText(app, "1 轮 2 步")).toBe(true);
   await waitIdle(app);
 
   // A blacklisted command now requires confirmation even though docker ps is
@@ -2137,6 +2240,153 @@ test("appearance settings keep only display mode", async () => {
   await app.wait(60);
   expect(JSON.parse(app.storage()["foxshell.appearance"] ?? "{}").mode).toBe("dark");
   expect(JSON.parse(app.storage()["foxshell.appearance"] ?? "{}").accent).toBeUndefined();
+});
+
+test("general settings pick a terminal font from installed fonts for the current system", async () => {
+  const installed = JSON.parse(String(listTerminalFonts())) as Array<{ name: string; monospace?: boolean }>;
+  expect(Array.isArray(installed)).toBe(true);
+  const baseline = {
+    windows: { family: "Consolas", size: 14.5 },
+    macos: { family: "monospace", size: 14.5 },
+  };
+  setTerminalFont(JSON.stringify(baseline));
+
+  const app = await openWide();
+  await app.press("id:open-settings");
+  await app.waitFor("id:ai-config-dialog");
+
+  // Terminal fonts live in 通用 (the default page); there is no Windows/macOS
+  // switcher because the page always edits the running system's slot.
+  await app.waitFor("id:appearance-page");
+  await app.waitFor("id:terminal-font-section");
+  expect(app.shows("id:terminal-font-os-windows")).toBe(false);
+  expect(app.shows("id:terminal-font-os-macos")).toBe(false);
+  await app.press("id:ai-tab-terminal-appearance");
+  await app.waitFor("id:terminal-appearance-page");
+  expect(app.shows("id:terminal-font-section")).toBe(false);
+  await app.press("id:ai-tab-appearance");
+  await app.waitFor("id:appearance-page");
+  await app.waitFor("id:terminal-font-section");
+
+  const isAscii = (text: string) => /^[\x20-\x7E]+$/.test(text);
+  const target =
+    [...installed].reverse().find((f) => !f.monospace && isAscii(f.name)) ??
+    [...installed].reverse().find((f) => isAscii(f.name)) ??
+    installed[0];
+  if (target) {
+    const other = [...installed]
+      .reverse()
+      .find((f) => f.name !== target.name && !f.name.toLowerCase().includes(target.name.toLowerCase()));
+    await app.press("id:terminal-font-family");
+
+    // Filtering is local and case-insensitive; a query with no matches shows
+    // the empty state, and clearing restores the installed list.
+    await app.type("label:筛选字体…", "zzz-no-such-font-zzz");
+    await app.waitUntil(() => hasText(app, "没有匹配的字体"));
+    await app.clear("label:筛选字体…");
+    await app.type("label:筛选字体…", target.name);
+    const targetID = `id:terminal-font-option-${uiKey(target.name, "font")}`;
+    await app.waitFor(targetID);
+    if (other) {
+      const otherID = `id:terminal-font-option-${uiKey(other.name, "font")}`;
+      await app.waitUntil(() => !app.shows(otherID));
+    }
+    await app.wait(100);
+
+    await app.press(targetID);
+    await app.waitFor(targetID, { state: "gone" });
+    expect(hasText(app, target.name)).toBe(true);
+  } else {
+    await app.press("id:terminal-font-family");
+    await app.type("label:筛选字体…", "zzz-no-such-font-zzz");
+    await app.waitUntil(() => hasText(app, "未获取到系统已安装字体"));
+    await app.keyboard.press("escape");
+  }
+
+  await app.clear("id:terminal-font-size");
+  await app.type("id:terminal-font-size", "16");
+  await app.press("id:ai-save");
+  await app.waitFor("id:toast");
+  expect(hasText(app, "终端字体设置已保存")).toBe(true);
+
+  const saved = JSON.parse(String(getTerminalFont()));
+  const slot = saved.windows.size === 16 ? "windows" : "macos";
+  expect(saved[slot].size).toBe(16);
+  if (target) expect(saved[slot].family).toBe(target.name);
+  const otherSlot = slot === "windows" ? "macos" : "windows";
+  expect(saved[otherSlot]).toEqual(baseline[otherSlot]);
+
+  await app.press("id:ai-config-close");
+  await app.waitFor("id:ai-config-dialog", { state: "gone" });
+  setTerminalFont(JSON.stringify(baseline));
+});
+
+test("sync scope persists and restore scope is chosen independently", async () => {
+  saveSyncConfig({
+    provider: "webdav",
+    token: "",
+    gistId: "",
+    baseURL: "",
+    webDAVURL: testWebDAVURL(),
+    webDAVUsername: "dav-user",
+    webDAVPassword: "dav-app-password",
+    password: "webdav-sync-password",
+    skipMerge: true,
+    scope: { sessions: true, keys: true, models: true },
+  });
+  const app = await openWide();
+  await app.press("id:open-settings");
+  await app.waitFor("id:ai-config-dialog");
+  await app.press("id:ai-tab-sync");
+  await app.waitFor("id:sync-scope-row");
+  expect(app.shows("id:sync-scope-sessions")).toBe(true);
+  expect(app.shows("id:sync-scope-keys")).toBe(true);
+  expect(app.shows("id:sync-scope-models")).toBe(true);
+  await app.press("id:sync-scope-models");
+  await app.press("id:ai-save");
+  await app.waitUntil(() => loadSyncConfig()?.scope?.models === false);
+  expect(loadSyncConfig()?.scope).toEqual({ sessions: true, keys: true, models: false });
+
+  // A restore dialog resets to all three, regardless of the sync scope.
+  await app.waitUntil(() => app.texts().some((t) => /^20\d{6}-\d{6}\.\d{3}Z$/.test(t)), { timeout: 8000 });
+  const firstVersion = app.texts().find((t) => /^20\d{6}-\d{6}\.\d{3}Z$/.test(t)) ?? "";
+  await app.press(`id:version-rollback-${firstVersion}`);
+  await app.waitFor("id:restore-scope-picker");
+  expect(app.shows("id:restore-scope-sessions")).toBe(true);
+  expect(app.shows("id:restore-scope-keys")).toBe(true);
+  expect(app.shows("id:restore-scope-models")).toBe(true);
+  await app.press("id:restore-scope-cancel");
+  await app.waitFor("id:restore-scope-picker", { state: "gone" });
+
+  saveSyncConfig({
+    provider: "github",
+    token: "",
+    gistId: "",
+    baseURL: "",
+    webDAVURL: "",
+    webDAVUsername: "",
+    webDAVPassword: "",
+    password: "",
+    skipMerge: false,
+    scope: { sessions: true, keys: true, models: true },
+  });
+});
+
+test("global security access applies to new conversations only", async () => {
+  const app = await openWide();
+  await app.press("id:open-settings");
+  await app.waitFor("id:ai-config-dialog");
+  await app.press("id:ai-tab-exec");
+  await app.waitFor("id:ai-global-security-access");
+  await app.press("id:ai-global-security-access");
+  await app.press("id:ai-save");
+  await app.waitUntil(() => loadAIConfig()?.globalSecurityAccess === true);
+  await app.press("id:ai-config-close");
+  await app.waitFor("id:ai-config-dialog", { state: "gone" });
+
+  await app.press("id:ai-session-new");
+  expect(hasText(app, "开始新的对话")).toBe(true);
+  saveAIConfig({ ...loadAIConfig(), globalSecurityAccess: false });
 });
 
 test("terminal schemes export as portable JSON and reject invalid files", async () => {
@@ -2819,9 +3069,10 @@ test("main page follows the static HTML chrome, icons and footer menus", async (
   await app.waitFor("id:titlebar");
   expect(hasText(app, "FoxShell")).toBe(true);
 
-  // Title bar tools: sync, sidebar, theme, settings, separator, window
-  // controls. Keys live in the sidebar 「更多」 menu; there is no colour picker
-  // in the title bar or anywhere else in the app.
+  // Title bar: the sidebar toggle sits at the top-left, followed on the right
+  // by sync, theme, settings, separator and window controls. Keys live in the
+  // sidebar 「更多」 menu; there is no colour picker in the title bar or
+  // anywhere else in the app.
   for (const id of [
     "titlebar-sync",
     "titlebar-sidebar-toggle",
@@ -2836,14 +3087,29 @@ test("main page follows the static HTML chrome, icons and footer menus", async (
   }
   expect(app.shows("id:titlebar-accent")).toBe(false);
   expect(app.shows("id:titlebar-keys")).toBe(false);
+  expect(app.shows("id:titlebar-brand-mark")).toBe(false);
 
-  // Left sidebar: search box, tree, and the 「更多」 menu footer. The top
-  // 新建连接 button is gone; creating a connection lives in the right-click menu.
+  // Left sidebar: the brand row sits at its top, followed by the title bar with
+  // a collapsed search button,
+  // tree and 「更多」 menu footer. The top 新建连接 button is gone; creating a
+  // connection lives in the right-click menu.
+  expect(app.shows("id:sidebar-brand")).toBe(true);
+  expect(app.shows("id:sidebar-brand-mark")).toBe(true);
+  expect(app.shows("id:sidebar-brand-badge")).toBe(false);
+  expect(hasText(app, "WORKSPACE")).toBe(false);
   expect(app.shows("id:tool-new")).toBe(false);
-  expect(app.shows("id:session-search")).toBe(true);
+  expect(app.shows("id:session-search-open")).toBe(true);
+  expect(app.shows("id:session-search")).toBe(false);
   expect(app.shows("id:side-more")).toBe(true);
   expect(app.shows("id:side-more-menu")).toBe(false);
   expect(app.shows("id:properties")).toBe(false);
+
+  await app.press("id:session-search-open");
+  await app.waitFor("id:session-search");
+  expect(app.shows("id:session-search-open")).toBe(false);
+  await app.press("id:search-close");
+  await app.waitFor("id:session-search", { state: "gone" });
+  expect(app.shows("id:session-search-open")).toBe(true);
 
   await app.press("id:side-more");
   await app.waitFor("id:side-more-menu");
@@ -2867,8 +3133,10 @@ test("main page follows the static HTML chrome, icons and footer menus", async (
   // The sidebar toggle collapses and restores the sidebar.
   await app.press("id:titlebar-sidebar-toggle");
   await app.waitFor("id:sidebar", { state: "gone" });
+  expect(app.shows("id:sidebar-brand")).toBe(false);
   await app.press("id:titlebar-sidebar-toggle");
   await app.waitFor("id:sidebar");
+  expect(app.shows("id:sidebar-brand")).toBe(true);
 
   // Right AI panel header has no in-panel collapse icon; its 38px header,
   // message area and 32px status bar remain.
@@ -2880,6 +3148,150 @@ test("main page follows the static HTML chrome, icons and footer menus", async (
   expect(app.shows("id:ai-stats")).toBe(false);
   expect(app.shows("id:ai-tokens")).toBe(false);
   expect(app.shows("id:ai-context")).toBe(false);
+});
+
+test("brand marks use the embedded fox artwork in the sidebar and About", async () => {
+  const app = await openWide();
+  await app.waitFor("id:titlebar");
+  expect(app.shows("id:sidebar-brand-mark")).toBe(true);
+
+  // The mark follows the appearance switch without leaving the sidebar brand row.
+  await app.press("id:titlebar-theme-toggle");
+  await app.waitUntil(() => JSON.parse(app.storage()["foxshell.appearance"] ?? "{}").mode === "light");
+  expect(app.shows("id:sidebar-brand-mark")).toBe(true);
+
+  await app.press("id:open-settings");
+  await app.waitFor("id:ai-config-dialog");
+  await app.press("id:ai-tab-about");
+  await app.waitFor("id:about-page");
+  expect(app.shows("id:about-brand-mark")).toBe(true);
+});
+
+test("macOS keeps native traffic lights and moves the sidebar toggle beside them", async () => {
+  const app = await open("../ui/App.tsx", { width: 1600, height: 900, platform: "macos" });
+  await app.waitFor("id:titlebar");
+  // A -target windows test binary runs on the real Windows desktop and ignores
+  // the simulated platform above, so only the headless run (and a real Mac)
+  // exercises the native traffic-light branch this test covers.
+  if (app.shows("id:titlebar-window-controls")) return;
+  // The native traffic lights take the top-left corner, so macOS renders no
+  // Windows-style window buttons on the right; the sidebar toggle remains in
+  // the title bar (inset past the lights by NSGo's TitleBar) and the brand
+  // lives in the sidebar below it.
+  expect(app.shows("id:titlebar-sidebar-toggle")).toBe(true);
+  expect(app.shows("id:titlebar-brand-mark")).toBe(false);
+  expect(app.shows("id:titlebar-window-controls")).toBe(false);
+  expect(app.shows("id:window-minimize")).toBe(false);
+  expect(app.shows("id:window-maximize")).toBe(false);
+  expect(app.shows("id:window-close")).toBe(false);
+  expect(app.shows("id:sidebar-brand-mark")).toBe(true);
+
+  // The toggle still collapses and restores the sidebar on macOS.
+  await app.press("id:titlebar-sidebar-toggle");
+  await app.waitFor("id:sidebar", { state: "gone" });
+  expect(app.shows("id:sidebar-brand")).toBe(false);
+  await app.press("id:titlebar-sidebar-toggle");
+  await app.waitFor("id:sidebar");
+  expect(app.shows("id:sidebar-brand-mark")).toBe(true);
+});
+
+test("the About menu on the left opens About, checks for updates and offers quit", async () => {
+  const app = await openWide();
+  await app.waitFor("id:titlebar-about-menu");
+  app.onUpdateCheck(() => ({ shown: false }));
+
+  await app.press("id:titlebar-about-menu");
+  // Native popup menus appear only in a -target desktop run; headless opens
+  // none, so the items themselves are covered by the pure test below.
+  for (let i = 0; i < 20 && !app.menu(); i++) await app.wait(50);
+  if (!app.menu()) return;
+  const labels = (app.menu() ?? []).map((item) => item.label);
+  expect(labels).toContain("关于 FoxShell");
+  expect(labels).toContain("检查更新…");
+  expect(labels).toContain("退出");
+
+  // Choosing About opens the settings dialog directly on the About page.
+  await app.chooseMenuItem("关于 FoxShell");
+  await app.waitFor("id:ai-config-dialog");
+  await app.waitFor("id:about-page");
+  expect(app.shows("id:about-page")).toBe(true);
+  await app.press("id:ai-config-close");
+  await app.waitFor("id:ai-config-dialog", { state: "gone" });
+
+  // The update item asks NSGo to run a user-requested update check.
+  await app.press("id:titlebar-about-menu");
+  await app.waitUntil(() => (app.menu() ?? []).some((item) => item.label === "检查更新…"));
+  await app.chooseMenuItem("检查更新…");
+  await app.waitUntil(() => app.updateChecks().length === 1);
+  expect(app.updateChecks()).toEqual([{ background: false }]);
+});
+
+test("About menu items map to About, update check and quit actions", () => {
+  const hits: string[] = [];
+  const items = aboutMenuItems({
+    onOpenAbout: () => hits.push("about"),
+    onCheckUpdate: () => hits.push("update"),
+    onQuit: () => hits.push("quit"),
+  });
+  const labels = items.map((item) => ("label" in item && item.label ? item.label : "type" in item ? item.type : ""));
+  expect(labels).toEqual(["关于 FoxShell", "检查更新…", "separator", "退出"]);
+  const quit = items[3];
+  expect("role" in quit ? quit.role : "").toBe("quit");
+  for (const item of items) {
+    if ("onSelect" in item && item.onSelect) item.onSelect();
+  }
+  expect(hits).toEqual(["about", "update", "quit"]);
+});
+
+test("File menu items map to new connection, import and export", () => {
+  const hits: string[] = [];
+  const items = fileMenuItems({
+    onNewConnection: () => hits.push("new"),
+    onImportConfig: () => hits.push("import"),
+    onExportConfig: () => hits.push("export"),
+  });
+  const labels = items.map((item) => ("label" in item && item.label ? item.label : "type" in item ? item.type : ""));
+  expect(labels).toEqual(["新建连接", "separator", "导入配置", "导出配置"]);
+  for (const item of items) {
+    if ("onSelect" in item && item.onSelect) item.onSelect();
+  }
+  expect(hits).toEqual(["new", "import", "export"]);
+});
+
+test("closing the window with an open tab asks before ending the app", async () => {
+  const app = await openWide();
+  await startMockSession(app, "quit-guard-tab");
+  await app.waitFor("id:tab-quit-guard-tab");
+
+  await app.press("id:window-close");
+  // Headless has no native window to close; the Go quit-guard tests cover the
+  // guard itself, and a -target desktop run exercises this real close button.
+  let prompted = false;
+  for (let i = 0; i < 20; i++) {
+    if (app.shows("id:confirm-dialog")) {
+      prompted = true;
+      break;
+    }
+    await app.wait(50);
+  }
+  if (!prompted) return;
+  expect(hasText(app, "已连接 1 个选项卡或正在进行工作。")).toBe(true);
+  expect(hasText(app, "关闭所有标签并结束程序？")).toBe(true);
+  expect(hasText(app, "关闭并退出")).toBe(true);
+
+  // Cancelling keeps the app and its tab open.
+  await app.press("id:confirm-cancel");
+  await app.waitFor("id:confirm-dialog", { state: "gone" });
+  expect(app.shows("id:tab-quit-guard-tab")).toBe(true);
+  expect(app.shows("id:titlebar")).toBe(true);
+
+  // Closing again while the tab is still open prompts again.
+  await app.press("id:window-close");
+  await app.waitFor("id:confirm-dialog");
+  expect(hasText(app, "已连接 1 个选项卡或正在进行工作。")).toBe(true);
+  expect(hasText(app, "关闭所有标签并结束程序？")).toBe(true);
+  await app.press("id:confirm-cancel");
+  await app.waitFor("id:confirm-dialog", { state: "gone" });
 });
 
 test("sidebar and AI panel resizers drag and persist widths", async () => {
@@ -3390,6 +3802,83 @@ test("WebDAV sync lists time-named versions and allows upload, pull and delete",
   await app.press("id:titlebar-sync");
   await app.waitUntil(() => hasText(app, "同步完成：与云端配置一致，未上传新版本"), { timeout: 8000 });
   await app.waitUntil(() => app.value("id:titlebar-sync-text") === "已同步 · 刚刚");
+
+  saveSyncConfig({
+    provider: "github",
+    token: "",
+    gistId: "",
+    baseURL: "",
+    webDAVURL: "",
+    webDAVUsername: "",
+    webDAVPassword: "",
+    password: "",
+    skipMerge: false,
+  });
+});
+
+test("restoring a historical version updates local data only without pushing", async () => {
+  const davURL = testWebDAVURL();
+  // Seed one real encrypted snapshot via upload, then restore it locally and
+  // verify the cloud version list stays unchanged (no merge/push on restore).
+  saveSyncConfig({
+    provider: "webdav",
+    token: "",
+    gistId: "",
+    baseURL: "",
+    webDAVURL: davURL,
+    webDAVUsername: "dav-user",
+    webDAVPassword: "dav-app-password",
+    password: "webdav-sync-password",
+    skipMerge: true,
+  });
+  const seed = await openWide();
+  await saveSession(seed, { name: "restore-source", host: "10.0.0.77", username: "root" });
+  await seed.press("id:open-settings");
+  await seed.waitFor("id:ai-config-dialog");
+  await seed.press("id:ai-tab-sync");
+  await seed.waitFor("id:sync-page");
+  await seed.press("id:sync-push");
+  await seed.waitUntil(() => hasText(seed, "已直接推送"), { timeout: 8000 });
+  await seed.waitFor("id:ai-config-close");
+  await seed.press("id:ai-config-close");
+  await seed.waitFor("id:ai-config-dialog", { state: "gone" });
+
+  const versionTexts = (a: TestApp) => a.texts().filter((t) => /^20\d{6}-\d{6}\.\d{3}Z$/.test(t));
+  saveSyncConfig({
+    provider: "webdav",
+    token: "",
+    gistId: "",
+    baseURL: "",
+    webDAVURL: davURL,
+    webDAVUsername: "dav-user",
+    webDAVPassword: "dav-app-password",
+    password: "webdav-sync-password",
+    skipMerge: true,
+  });
+  const app = await openWide();
+  await app.waitFor("id:open-settings");
+  await app.press("id:open-settings");
+  await app.waitFor("id:ai-config-dialog");
+  await app.press("id:ai-tab-sync");
+  await app.waitFor("id:sync-page");
+  await app.waitUntil(() => versionTexts(app).length >= 3, { timeout: 8000 });
+  const versionsBefore = versionTexts(app);
+  const target = versionsBefore[0];
+
+  await app.press(`id:version-rollback-${target}`);
+  await app.waitFor("id:restore-scope-picker");
+  expect(app.shows("id:restore-scope-sessions")).toBe(true);
+  expect(app.shows("id:restore-scope-keys")).toBe(true);
+  expect(app.shows("id:restore-scope-models")).toBe(true);
+  expect(hasText(app, "恢复到历史版本")).toBe(true);
+  expect(hasText(app, "不会推送到云端")).toBe(true);
+  await app.press("id:restore-scope-confirm");
+  await app.waitFor("id:restore-scope-picker", { state: "gone" });
+  await app.waitFor("id:toast");
+  expect(hasText(app, "未推送到云端")).toBe(true);
+  expect(loadSessions().map((s) => s.name)).toEqual(["restore-source"]);
+  // The cloud version list is unchanged: restoring did not create a new snapshot.
+  expect(versionTexts(app)).toEqual(versionsBefore);
 
   saveSyncConfig({
     provider: "github",

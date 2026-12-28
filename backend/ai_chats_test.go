@@ -308,7 +308,7 @@ func TestAIChatWindowAndPartialUpdate(t *testing.T) {
 			})
 		default:
 			entries = append(entries, map[string]any{
-				"id": entryID, "kind": "message", "role": "assistant", "content": fmt.Sprintf("answer-%03d", i),
+				"id": entryID, "kind": "message", "role": "assistant", "content": fmt.Sprintf("answer-%03d", i), "modelCall": true,
 			})
 		}
 	}

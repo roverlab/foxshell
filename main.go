@@ -21,14 +21,22 @@ import (
 //go:embed ui nsgo.yaml
 var src embed.FS
 
+// 随应用嵌入的狐狸品牌标识：透明底矢量图，填充为 currentColor，
+// 由界面按当前主题的主文字色着色，不单独维护品牌颜色。
+//
+//go:embed ui/assets/fox-mark.svg
+var foxMarkSVG []byte
+
 // Root is the app: what App.tsx mounts.
 var Root = compiler.App(src, "ui/App.tsx")
 
 // init bridges the few desktop-window calls the TSX surface does not expose
 // yet, so the app can draw its own caption buttons, and registers the Lucide
 // icons (https://lucide.dev, ISC license) that the interface uses. Only the
-// icons named here are linked into the binary.
+// icons named here are linked into the binary. The FoxShell brand mark is
+// parsed once from the embedded SVG artwork so the UI can keep it vector.
 func init() {
+	foxMark := core.MustParseSVG(foxMarkSVG)
 	tsxui.Icons(map[string]func() *core.SVG{
 		"activity":                        lucide.Activity,
 		"arrow-up":                        lucide.ArrowUp,
@@ -47,6 +55,7 @@ func init() {
 		"eye-off":                         lucide.EyeOff,
 		"file":                            lucide.File,
 		"folder":                          lucide.Folder,
+		"fox-mark":                        func() *core.SVG { return foxMark },
 		"git-commit-horizontal":           lucide.GitCommitHorizontal,
 		"info":                            lucide.Info,
 		"key-round":                       lucide.KeyRound,
@@ -85,12 +94,20 @@ func init() {
 		"showWindowControls": func(cx *core.Scope) {
 			desktop.SetWindowControls(cx, core.WindowControls{})
 		},
+		// 关闭确认：界面告知当前标签页数量，退出请求到达时由 Go 侧的
+		// OnQuitRequest 暂停退出并回调界面显示确认对话框。
+		"installQuitGuard":   installQuitGuard,
+		"setOpenTabCount":    setOpenTabCount,
+		"resolveQuitRequest": resolveQuitRequest,
+		"requestQuit":        requestAppQuit,
 	})
 }
 
 func main() {
 	nsgo.Run(Root,
 		nsgo.WindowSize(1200, 760),
-		nsgo.WindowTitleBar(core.TitleBarHidden, 40),
+		// 隐藏系统标题栏后自绘顶栏（M.titleH = 42）；macOS 的原生红绿灯由
+		// NSGo 按这个高度在左上角垂直居中，系统窗口按钮的位置保持不变。
+		nsgo.WindowTitleBar(core.TitleBarHidden, 42),
 	)
 }

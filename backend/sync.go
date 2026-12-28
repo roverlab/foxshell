@@ -74,6 +74,44 @@ type SyncConfig struct {
 	// SkipMerge makes pushes overwrite the cloud copy with the latest local
 	// snapshot directly. The default is to merge the cloud copy locally first.
 	SkipMerge bool `json:"skipMerge,omitempty"`
+	// Scope selects which categories take part in sync. Nil means all three.
+	Scope *SyncScope `json:"scope,omitempty"`
+}
+
+// SyncScope selects the categories carried by a sync operation.
+type SyncScope struct {
+	Sessions bool `json:"sessions"`
+	Keys     bool `json:"keys"`
+	Models   bool `json:"models"`
+}
+
+func normalizeSyncScope(s *SyncScope) SyncScope {
+	if s == nil {
+		return SyncScope{Sessions: true, Keys: true, Models: true}
+	}
+	return SyncScope{Sessions: s.Sessions, Keys: s.Keys, Models: s.Models}
+}
+
+func (c SyncConfig) scope() SyncScope {
+	return normalizeSyncScope(c.Scope)
+}
+
+// filterSyncPayload clears the categories excluded by scope before upload or
+// comparison, so excluded local data is never uploaded and never counts as a
+// difference for conditional push.
+func filterSyncPayload(payload SyncPayload, scope SyncScope) SyncPayload {
+	if !scope.Sessions {
+		payload.Sessions = []Session{}
+	}
+	if !scope.Keys {
+		payload.Keys = []SSHKey{}
+	}
+	if !scope.Models {
+		payload.AI.Providers = []AIProvider{}
+		payload.AI.ChatProvider = ""
+		payload.AI.ChatModel = ""
+	}
+	return payload
 }
 
 // SyncPayload is the encrypted body: a snapshot of everything worth carrying
@@ -720,6 +758,7 @@ func syncPush(ctx context.Context, cfg SyncConfig) (SyncPushResult, error) {
 	if err != nil {
 		return SyncPushResult{}, err
 	}
+	payload = filterSyncPayload(payload, cfg.scope())
 	target, err := newSyncTarget(cfg)
 	if err != nil {
 		return SyncPushResult{}, err
@@ -742,6 +781,7 @@ func syncPushIfChanged(ctx context.Context, cfg SyncConfig) (SyncPushResult, err
 	if err != nil {
 		return SyncPushResult{}, err
 	}
+	payload = filterSyncPayload(payload, cfg.scope())
 	target, err := newSyncTarget(cfg)
 	if err != nil {
 		return SyncPushResult{}, err
@@ -847,6 +887,7 @@ func syncPull(ctx context.Context, cfg SyncConfig) (SyncPullResult, error) {
 		return SyncPullResult{}, errors.New("解密后的数据无法解析，同步密码可能不匹配。")
 	}
 	payload, _ = sanitizeSyncPayload(payload)
+	payload = filterSyncPayload(payload, cfg.scope())
 
 	localSessions, err := loadSessions()
 	if err != nil {
@@ -933,7 +974,9 @@ func init() {
 		"syncPushIfChanged":   syncPushIfChanged,
 		"syncPull":            syncPull,
 		"syncVersions":        syncVersions,
-		"syncRollbackVersion": syncRollbackVersion,
+		"syncRollbackVersion": func(ctx context.Context, cfg SyncConfig, version string, scope *SyncRestoreScope) (SyncRollbackResult, error) {
+			return syncRollbackVersion(ctx, cfg, version, scope)
+		},
 		"syncDeleteVersion":   syncDeleteVersion,
 	})
 }

@@ -179,7 +179,7 @@ func TestWebDAVSyncPushListPullRollbackDelete(t *testing.T) {
 
 	// Roll back to the first file, then push the restored state as a third
 	// timestamp-named snapshot without deleting any existing version.
-	restored, err := syncRollbackVersion(ctx, cfg, first.VersionId)
+	restored, err := syncRollbackVersion(ctx, cfg, first.VersionId, nil)
 	if err != nil {
 		t.Fatalf("WebDAV rollback: %v", err)
 	}

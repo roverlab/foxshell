@@ -35,6 +35,9 @@ export interface AIConfigData {
   maxSteps: number;
   devNullRedirectHazard: boolean;
   blacklist: string[];
+  globalSecurityAccess: boolean;
+  /** Frozen security access for one conversation; empty for legacy chats. */
+  securityAccess?: boolean;
 }
 
 export interface AIToolCallData {
@@ -72,6 +75,8 @@ export interface AIMessageEntry {
   streaming?: boolean;
   error?: boolean;
   stopped?: boolean;
+  /** Marks one assistant reply produced by a model request (one AI interaction). */
+  modelCall?: boolean;
 }
 
 export interface AICommandEntry {
@@ -146,8 +151,11 @@ export interface AIConversation {
    *  current last-selected default" (e.g. a fresh chat before first config). */
   chatProvider: string;
   chatModel: string;
+  /** Frozen security access for this conversation; set when created. */
+  securityAccess?: boolean;
   /** OpenCode Agent session UUID: stable for every request in this conversation. */
   agentSessionId: string;
+  /** Frozen security access state; undefined for older conversations. */
   createdAt: number;
   updatedAt: number;
 
@@ -253,7 +261,7 @@ export function normalizeEnv(raw: unknown): AIShellEnvData {
 }
 
 export function emptyConfig(): AIConfigData {
-  return { providers: [], chatProvider: "", chatModel: "", maxSteps: 20, devNullRedirectHazard: false, blacklist: [] };
+  return { providers: [], chatProvider: "", chatModel: "", maxSteps: 20, devNullRedirectHazard: false, blacklist: [], globalSecurityAccess: false };
 }
 
 export function normalizeBlacklistEntries(raw: unknown): string[] {
@@ -341,6 +349,7 @@ export function normalizeConfig(raw: unknown): AIConfigData {
     maxSteps,
     devNullRedirectHazard: !!r.devNullRedirectHazard,
     blacklist: normalizeBlacklistEntries(r.blacklist),
+    globalSecurityAccess: !!r.globalSecurityAccess,
   };
 }
 
@@ -448,8 +457,10 @@ export function entryCounts(entries: AIEntry[]): { turns: number; steps: number 
   let turns = 0;
   let steps = 0;
   for (const e of entries) {
-    if (e.kind === "command") steps += 1;
-    else if (e.role === "user") turns += 1;
+    if (e.kind === "message") {
+      if (e.role === "user") turns += 1;
+      else if (e.modelCall) steps += 1;
+    }
   }
   return { turns, steps };
 }
@@ -499,6 +510,7 @@ export interface StoredConversation {
   chatProvider: string;
   chatModel: string;
   agentSessionId: string;
+  securityAccess?: boolean;
   messages: AIChatMessageData[];
   createdAt: number;
   updatedAt: number;
@@ -575,6 +587,7 @@ export function restoreEntries(raw: unknown): AIEntry[] {
       const msg: AIMessageEntry = { id, kind: "message", role, content };
       if (e.error) msg.error = true;
       if (e.stopped || streaming) msg.stopped = true;
+      if (role === "assistant" && e.modelCall) msg.modelCall = true;
       out.push(msg);
     } else if (e.kind === "command") {
       let status = String(e.status ?? "failed");
@@ -639,6 +652,7 @@ export function restoreStore(raw: string): Record<string, StoredConversation[]> 
         chatProvider: typeof c.chatProvider === "string" ? c.chatProvider.trim() : "",
         chatModel: typeof c.chatModel === "string" ? c.chatModel.trim() : "",
         agentSessionId: String(c.agentSessionId ?? ""),
+        securityAccess: typeof c.securityAccess === "boolean" ? c.securityAccess : undefined,
         messages: normalizeMessages(c.messages),
         createdAt: num(c.createdAt, Date.now()),
         updatedAt: num(c.updatedAt, Date.now()),
@@ -701,6 +715,7 @@ export interface StoredConversationWindow {
   chatProvider: string;
   chatModel: string;
   agentSessionId: string;
+  securityAccess?: boolean;
   createdAt: number;
   updatedAt: number;
   start: number;
@@ -737,7 +752,8 @@ export function loadStoredConversationWindow(
         usage: normalizeUsage(r.usage),
         chatProvider: typeof r.chatProvider === "string" ? r.chatProvider.trim() : "",
         chatModel: typeof r.chatModel === "string" ? r.chatModel.trim() : "",
-        agentSessionId: String(r.agentSessionId ?? ""),
+  agentSessionId: String(r.agentSessionId ?? ""),
+  securityAccess: typeof r.securityAccess === "boolean" ? r.securityAccess : undefined,
         createdAt: num(r.createdAt, Date.now()),
         updatedAt: num(r.updatedAt, Date.now()),
         start: Math.max(0, Math.floor(num(r.start, 0))),
@@ -774,6 +790,7 @@ export interface AIConversationUpdate {
   chatProvider?: string;
   chatModel?: string;
   agentSessionId?: string;
+  securityAccess?: boolean;
   createdAt?: number;
   updatedAt?: number;
   entryStart?: number;
@@ -786,6 +803,7 @@ function serializeEntryForStore(e: AIEntry): AIEntry {
     const out: AIMessageEntry = { id: e.id, kind: "message", role: e.role, content: e.content };
     if (e.error) out.error = true;
     if (e.stopped) out.stopped = true;
+    if (e.modelCall) out.modelCall = true;
     return out;
   }
   return { ...e, expanded: false };
@@ -804,6 +822,7 @@ export function persistConversationUpdate(sid: string, cid: string, patch: AICon
   if (patch.chatProvider !== undefined) payload.chatProvider = patch.chatProvider;
   if (patch.chatModel !== undefined) payload.chatModel = patch.chatModel;
   if (patch.agentSessionId !== undefined) payload.agentSessionId = patch.agentSessionId;
+  if (patch.securityAccess !== undefined) payload.securityAccess = patch.securityAccess;
   if (patch.createdAt !== undefined) payload.createdAt = patch.createdAt;
   if (patch.updatedAt !== undefined) payload.updatedAt = patch.updatedAt;
   if (patch.entryStart !== undefined) payload.entryStart = patch.entryStart;

@@ -1,6 +1,7 @@
 package backend
 
 import (
+	"encoding/json"
 	"fmt"
 	"net"
 	"runtime"
@@ -396,7 +397,24 @@ func init() {
 		"localPickTerminalScheme": localPickTerminalScheme,
 		"localReadTerminalScheme": localReadTerminalScheme,
 		"localSaveTerminalScheme": localSaveTerminalScheme,
+		"getTerminalFont":         getTerminalFont,
+		"setTerminalFont":         setTerminalFont,
+		"listTerminalFonts":       listTerminalFonts,
+		"terminalFontPlatform":    terminalFontPlatform,
 	})
+}
+
+func getTerminalFont(_ *core.Scope) string {
+	win, err := normalizeTerminalFontSetting("windows", terminalFontState.Windows)
+	if err != nil {
+		win = defaultTerminalFontSetting("windows")
+	}
+	mac, err := normalizeTerminalFontSetting("darwin", terminalFontState.MacOS)
+	if err != nil {
+		mac = defaultTerminalFontSetting("darwin")
+	}
+	data, _ := json.Marshal(terminalFontPref{Windows: win, MacOS: mac})
+	return string(data)
 }
 
 // relayoutTerminals asks every mounted terminal to repaint in place with its

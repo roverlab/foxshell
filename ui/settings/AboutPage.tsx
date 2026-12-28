@@ -51,7 +51,7 @@ export function AboutPage() {
           },
         ]}
       >
-        <BrandMark size={54} />
+        <BrandMark size={54} testID="about-brand-mark" />
         <View style={{ flexGrow: 1, minWidth: 0, flexDirection: "column", gap: 3 }}>
           <Text
             testID="about-name"

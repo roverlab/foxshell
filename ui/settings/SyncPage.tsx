@@ -6,6 +6,7 @@
 // remote listing itself.
 import { signal, Text, View } from "nsgo";
 import { Input } from "nsgo/base";
+import { Checkbox } from "nsgo/ui";
 import {
   loadSyncConfig,
   saveSyncConfig,
@@ -14,10 +15,11 @@ import {
   syncPush,
   syncTestConnection,
 } from "xshell";
-import { C, FIELD_H, FONT_MONO, FONT_UI } from "../theme";
+import { C, FIELD_H, FS, FONT_MONO, FONT_UI } from "../theme";
 import { FieldBox, INPUT_TEXT, PasswordField, SECTION_CAPTION, SectionLabel, Segmented, Switch, UiButton } from "../ui";
 import { toast } from "../toast";
 import { syncConfigReady, syncProviderOf, syncSnapshotProviderLabel, type SyncProviderId } from "../syncConfig";
+import { FULL_SYNC_SCOPE, normalizeSyncScope, SYNC_SCOPE_ITEMS, type SyncScope } from "../syncScope";
 import { Card, PageHeader, Row } from "./cards";
 import { Icon } from "../icons";
 import { syncStatus } from "../syncStatus";
@@ -108,6 +110,7 @@ export function SyncPage(props: { registerSave?: (save: () => boolean) => void }
   const s3SecretKey = signal(init.s3SecretKey ?? "");
   const password = signal(init.password ?? "");
   const skipMerge = signal(!!init.skipMerge);
+  const scope = signal<SyncScope>(normalizeSyncScope(init.scope));
   const busy = signal(""); // "" | "test" | "push" | "pull"
   const versionRefresh = signal(0);
 
@@ -131,6 +134,7 @@ export function SyncPage(props: { registerSave?: (save: () => boolean) => void }
     s3SecretKey: s3SecretKey(),
     password: password(),
     skipMerge: skipMerge(),
+    scope: scope(),
   });
 
   const persistConfig = (nextGistId?: string): boolean => {
@@ -439,6 +443,28 @@ export function SyncPage(props: { registerSave?: (save: () => boolean) => void }
 
       <SectionLabel label="加密与同步" style={SECTION_CAPTION} />
       <Card>
+        <View testID="sync-scope-row" style={{ paddingLeft: 20, paddingRight: 20, paddingTop: 16, paddingBottom: 14, flexDirection: "column", gap: 8, borderBottomWidth: 1, borderBottomColor: C.borderSoft }}>
+          <View style={{ flexDirection: "column", gap: 2 }}>
+            <Text style={{ fontFamily: FONT_UI, fontSize: FS.lg, fontWeight: 600, lineHeight: 20, color: C.text }}>
+              同步范围
+            </Text>
+            <Text style={{ fontFamily: FONT_UI, fontSize: FS.md, lineHeight: 19, color: C.textMuted }}>
+              选择参与同步的内容；默认全选。恢复历史版本时可在弹窗中单独选择覆盖范围。
+            </Text>
+          </View>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 22 }}>
+            {SYNC_SCOPE_ITEMS.map((item) => (
+              <View testID={`sync-scope-item-${item.key}`} style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
+                <Checkbox
+                  testID={item.getTestID}
+                  text={item.label}
+                  checked={scope()[item.key]}
+                  onChange={({ checked }) => scope.set({ ...scope(), [item.key]: checked })}
+                />
+              </View>
+            ))}
+          </View>
+        </View>
         <Row
           label="同步密码"
           desc="用于 AES-256-GCM 加密同步内容；保存后加密保存在本机，顶栏立即同步不再弹窗。清空并保存即可取消保存；密码丢失后云端数据无法解密。"

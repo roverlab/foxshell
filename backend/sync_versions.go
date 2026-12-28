@@ -8,6 +8,21 @@ import (
 	"time"
 )
 
+// SyncRestoreScope selects which categories a local restore replaces. It is
+// passed explicitly per restore action and is independent of SyncConfig.Scope.
+type SyncRestoreScope struct {
+	Sessions bool `json:"sessions"`
+	Keys     bool `json:"keys"`
+	Models   bool `json:"models"`
+}
+
+func normalizeRestoreScope(s *SyncRestoreScope) SyncRestoreScope {
+	if s == nil {
+		return SyncRestoreScope{Sessions: true, Keys: true, Models: true}
+	}
+	return *s
+}
+
 // SyncVersion is one cloud snapshot of the encrypted sync file: a GitHub Gist
 // revision, or a timestamp-named file/object on WebDAV or S3.
 type SyncVersion struct {
@@ -85,11 +100,11 @@ func syncVersionContent(ctx context.Context, cfg SyncConfig, version string) ([]
 	return target.ReadVersion(ctx, version)
 }
 
-// syncRollbackVersion restores the local sessions, keys and AI provider
-// selection from one historical revision or snapshot. Pushing the restored
-// state is a separate step so a network error never hides that local data was
-// restored.
-func syncRollbackVersion(ctx context.Context, cfg SyncConfig, version string) (SyncRollbackResult, error) {
+// syncRollbackVersion restores selected local categories from one historical
+// revision or snapshot. A nil scope restores all three; pushing the restored
+// state is never part of this function.
+func syncRollbackVersion(ctx context.Context, cfg SyncConfig, version string, scope *SyncRestoreScope) (SyncRollbackResult, error) {
+	restore := normalizeRestoreScope(scope)
 	cfg, err := normalizeSyncConfig(cfg)
 	if err != nil {
 		return SyncRollbackResult{}, err
@@ -132,23 +147,36 @@ func syncRollbackVersion(ctx context.Context, cfg SyncConfig, version string) (S
 	restoredAI.ChatProvider = payload.AI.ChatProvider
 	restoredAI.ChatModel = payload.AI.ChatModel
 	restoredAI = normalizeAIConfig(restoredAI)
-	if err := saveSessions(sessions); err != nil {
-		return SyncRollbackResult{}, err
+	if restore.Sessions {
+		if err := saveSessions(sessions); err != nil {
+			return SyncRollbackResult{}, err
+		}
 	}
-	if err := saveKeys(keys); err != nil {
-		return SyncRollbackResult{}, err
+	if restore.Keys {
+		if err := saveKeys(keys); err != nil {
+			return SyncRollbackResult{}, err
+		}
 	}
-	if err := saveAIConfig(restoredAI); err != nil {
-		return SyncRollbackResult{}, err
+	if restore.Models {
+		if err := saveAIConfig(restoredAI); err != nil {
+			return SyncRollbackResult{}, err
+		}
 	}
-	return SyncRollbackResult{
+	out := SyncRollbackResult{
 		Version:   version,
 		ShortID:   target.ShortVersionID(version),
-		Sessions:  len(sessions),
-		Keys:      len(keys),
-		Providers: len(payload.AI.Providers),
 		UpdatedAt: payload.UpdatedAt.Format(time.RFC3339),
-	}, nil
+	}
+	if restore.Sessions {
+		out.Sessions = len(sessions)
+	}
+	if restore.Keys {
+		out.Keys = len(keys)
+	}
+	if restore.Models {
+		out.Providers = len(payload.AI.Providers)
+	}
+	return out, nil
 }
 
 // syncDeleteVersion permanently deletes one snapshot file/object. GitHub Gist

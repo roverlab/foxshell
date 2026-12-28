@@ -1,7 +1,8 @@
-// Application icon set. Every glyph is an unmodified Lucide icon
-// (https://lucide.dev, ISC license) bundled with NSGo and registered by name
-// in main.go. This module only adapts the official pack to the app's theme
-// colour and layout box; no glyph paths are drawn here.
+// Application icon set. Every Lucide glyph is an unmodified icon
+// (https://lucide.dev, ISC license) bundled with NSGo, while the FoxShell
+// brand marks are the local SVG artwork in ui/assets; all are registered by
+// name in main.go. This module only adapts the pack to the app's theme colour
+// and layout box; no glyph paths are drawn here.
 
 import { View } from "nsgo";
 import type { ViewStyle } from "nsgo";
@@ -27,6 +28,7 @@ export type IconName =
   | "eye-off"
   | "file"
   | "folder"
+  | "fox-mark"
   | "git-commit-horizontal"
   | "info"
   | "key-round"
@@ -67,9 +69,9 @@ export interface IconProps {
 }
 
 /**
- * A Lucide icon in a fixed square box, painted in the app's secondary ink by
- * default. The glyph stays crisp at any size because NSGo draws Lucide's SVG
- * document as vectors.
+ * An application icon in a fixed square box, painted in the requested ink
+ * (the app's secondary ink by default). The glyph stays crisp at any size
+ * because NSGo draws each registered SVG document as vectors.
  */
 export function Icon(props: IconProps) {
   const size = () => props.size ?? 22;

@@ -87,12 +87,9 @@ export interface Palette {
   /** The raised, selected thumb of a segmented control. */
   segmentThumb: string;
 
-  // ---- Fine material details: top-edge light and the product mark ----
+  // ---- Fine material details: top-edge light ----
   /** Inset top highlight for raised dark surfaces and tactile controls. */
   highlight: string;
-  brandTop: string;
-  brandBottom: string;
-  brandInk: string;
 
   // ---- Semantic tones: each is an ink / wash / edge triple ----
   ok: string;
@@ -216,9 +213,6 @@ function buildPalette(dark: boolean): Palette {
       segmentThumb: "#161616",
 
       highlight: "rgba(255,255,255,0.06)",
-      brandTop: "#fafafa",
-      brandBottom: "#fafafa",
-      brandInk: "#161616",
 
       ok: "#4ade80",
       okSoft: "rgba(74,222,128,0.12)",
@@ -310,9 +304,6 @@ function buildPalette(dark: boolean): Palette {
     segmentThumb: "#ffffff",
 
     highlight: "rgba(255,255,255,0.9)",
-    brandTop: "#18181b",
-    brandBottom: "#18181b",
-    brandInk: "#fafafa",
 
     ok: "#16a34a",
     okSoft: "rgba(22,163,74,0.10)",
@@ -398,11 +389,6 @@ export function heroSurface(): { gradient: string; composer: string; composerGra
     composerGradient: C.bgCard,
     feature: C.bgElevated,
   };
-}
-
-/** Flat inverse-ink tile used by the FoxShell product mark. */
-export function brandSurface(): string {
-  return C.brandTop;
 }
 
 /** Flat muted tile behind the assistant glyph in the empty AI panel. */

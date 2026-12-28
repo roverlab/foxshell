@@ -188,7 +188,7 @@ func TestSyncVersionsListAndRollbackGitHub(t *testing.T) {
 	before, _ := loadSessions()
 	wrongPassword := cfg
 	wrongPassword.Password = "wrong-password"
-	if _, err := syncRollbackVersion(ctx, wrongPassword, oldest.ID); err == nil {
+	if _, err := syncRollbackVersion(ctx, wrongPassword, oldest.ID, nil); err == nil {
 		t.Fatal("rollback accepted a wrong password")
 	}
 	after, _ := loadSessions()
@@ -197,7 +197,7 @@ func TestSyncVersionsListAndRollbackGitHub(t *testing.T) {
 	}
 
 	// Roll back to version 1: local stores are replaced, not merged.
-	restored, err := syncRollbackVersion(ctx, cfg, oldest.ID)
+	restored, err := syncRollbackVersion(ctx, cfg, oldest.ID, nil)
 	if err != nil {
 		t.Fatalf("syncRollbackVersion: %v", err)
 	}
@@ -259,7 +259,7 @@ func TestSyncVersionsListAndRollbackGitHub(t *testing.T) {
 	if _, err := syncVersions(ctx, badGist); err == nil {
 		t.Fatal("invalid gist id was accepted")
 	}
-	if _, err := syncRollbackVersion(ctx, cfg, "../bad"); err == nil {
+	if _, err := syncRollbackVersion(ctx, cfg, "../bad", nil); err == nil {
 		t.Fatal("invalid version id was accepted")
 	}
 	// Gist revisions are not deletable; only WebDAV snapshot files can be removed.

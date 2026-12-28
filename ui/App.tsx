@@ -7,10 +7,17 @@ import {
   saveKeys,
   saveSessions,
   saveSyncConfig,
+  localPickSyncFile,
+  localReadSyncFile,
+  localExportSyncFile,
+  localImportSyncFile,
   setShellTheme,
   setTerminalAppearance,
   relayoutTerminals,
   LiveResizeShell,
+  installQuitGuard,
+  setOpenTabCount,
+  resolveQuitRequest,
   syncPull,
   syncPushIfChanged,
   type SyncConfig,
@@ -36,6 +43,7 @@ import { SettingsDialog } from "./settings/SettingsDialog";
 import { syncDataChanged } from "./settings/SyncPage";
 import { syncStatus } from "./syncStatus";
 import { syncConfigMissingMessage, syncConfigReady, syncProviderOf } from "./syncConfig";
+import { normalizeSyncScope } from "./syncScope";
 import {
   ROOT_ORDER_KEY,
   effectiveRootOrder,
@@ -241,10 +249,13 @@ function App() {
   const confirmDelete = signal<Session | null>(null);
   const groupDialog = signal<{ mode: "rename"; group: string } | { mode: "new" } | null>(null);
   const confirmDeleteGroup = signal<string | null>(null);
+  // 关闭程序前的确认：仍有标签页时由 Go 退出守卫回调打开。
+  const quitPromptOpen = signal(false);
+  const quitPromptTabs = signal(0);
   const keyManagerOpen = signal(false);
   const keyEditor = signal<{ mode: "add" | "edit"; keyId?: string } | null>(null);
   const syncPromptOpen = signal(false);
-  const settingsStartTab = signal<"providers" | "exec" | "appearance" | "terminal" | "sync">("appearance");
+  const settingsStartTab = signal<"providers" | "exec" | "appearance" | "terminal" | "sync" | "about">("appearance");
   // Empty named groups (created from the sidebar context menu) are kept
   // separately from sessions, so a group can exist before it has any session.
   const extraGroups = signal<string[]>([]);
@@ -358,22 +369,15 @@ function App() {
   };
   const selected = (): Session | null => sessions().find((s) => s.id === selectedSession()) ?? null;
 
-  // Saved histories belong to the saved server session, while the conversation
-  // currently shown in the panel belongs to the active tab. Selecting another
-  // saved session in the tree browses its history through a virtual scope.
+  // The AI panel follows only the active terminal tab. A single click on a
+  // sidebar connection only selects that row; switching tabs (or opening a tab)
+  // is what changes the visible conversation.
   const aiSessionId = (): string => {
-    const chosen = selectedSession();
-    if (chosen && resolve(chosen)) return chosen;
     const t = currentTab();
     return t ? t.sessionId : "";
   };
   const aiViewId = (): string => {
-    const chosen = selectedSession();
     const t = currentTab();
-    if (chosen && resolve(chosen)) {
-      if (t && t.sessionId === chosen) return t.id;
-      return `browse:${chosen}`;
-    }
     return t ? t.id : "";
   };
   const aiExecTabId = (sid: string): string => {
@@ -406,9 +410,60 @@ function App() {
     if (!ai.configOpen()) settingsStartTab.set("appearance");
   });
 
-  const openSettings = (tab: "providers" | "exec" | "appearance" | "terminal" | "sync" = "appearance") => {
+  // 关闭窗口 / 退出程序时，Go 侧的退出守卫按当前标签页数量决定：没有标签页
+  // 直接关闭；仍有标签页则暂停退出，回调这里显示确认对话框，用户选择后再
+  // 告诉守卫继续退出或取消。
+  effect(() => {
+    setOpenTabCount(tabs().length);
+  });
+  effect(() => {
+    installQuitGuard((count) => {
+      quitPromptTabs.set(count);
+      quitPromptOpen.set(true);
+    });
+  });
+
+  const openSettings = (tab: "providers" | "exec" | "appearance" | "terminal" | "sync" | "about" = "appearance") => {
     settingsStartTab.set(tab);
     ai.openConfig();
+  };
+
+  // 文件菜单的导入/导出复用同步的加密快照格式（foxshell-sync.json）：
+  // 导出用同步密码加密当前本机配置，导入解密后替换本机连接、密钥与 AI 供应商。
+  const importConfig = () => {
+    const password = String(loadSyncConfig()?.password ?? "");
+    if (password.trim() === "") {
+      toast.show("请先在「设置 → 同步」中填写并保存同步密码，再导入配置。", "info");
+      openSettings("sync");
+      return;
+    }
+    void Promise.resolve(localPickSyncFile())
+      .then((path) => {
+        const picked = typeof path === "string" ? path.trim() : "";
+        if (picked === "") return; // cancelled
+        const raw = localReadSyncFile(picked);
+        const res = localImportSyncFile(raw, password, normalizeSyncScope(loadSyncConfig()?.scope));
+        syncDataChanged.set(syncDataChanged() + 1);
+        toast.show(
+          `已导入配置：${res.sessions} 个连接、${res.keys} 个密钥、${res.providers} 个 AI 供应商（仅本机，未同步到云端）`,
+          "success",
+        );
+      })
+      .catch((e) => toast.show(`导入配置失败：${errText(e)}`, "error"));
+  };
+
+  const exportConfig = () => {
+    const password = String(loadSyncConfig()?.password ?? "");
+    if (password.trim() === "") {
+      toast.show("请先在「设置 → 同步」中填写并保存同步密码，再导出配置。", "info");
+      openSettings("sync");
+      return;
+    }
+    void Promise.resolve(localExportSyncFile("foxshell-sync.json", password))
+      .then((path) => {
+        if (typeof path === "string" && path.trim() !== "") toast.show("已导出配置文件（foxshell-sync.json）", "success");
+      })
+      .catch((e) => toast.show(`导出配置失败：${errText(e)}`, "error"));
   };
 
   // 顶栏同步按钮执行真实同步：设置了已保存的同步密码时直接开始，否则弹窗
@@ -714,6 +769,19 @@ function App() {
   const openNew = () => dialog.set({ mode: "new" });
   const openEdit = (s: Session | null) => {
     if (s) dialog.set({ mode: "edit", sessionId: s.id });
+  };
+
+  // 复制连接：保留原连接全部字段，仅换新的 UUID 并在名称后加副本后缀。
+  const duplicateSession = (s: Session) => {
+    const list = sessions();
+    const at = list.findIndex((item) => item.id === s.id);
+    if (at < 0) return;
+    const copy: Session = { ...s, id: makeSessionId(list), name: `${s.name} 副本` };
+    const next = [...list.slice(0, at + 1), copy, ...list.slice(at + 1)];
+    sessions.set(next);
+    persist(next);
+    selectSession(copy.id);
+    toast.show(`已复制连接：${copy.name}`);
   };
 
   // 连接 saves the session and opens (or activates) its tab; 确定 only saves.
@@ -1026,8 +1094,11 @@ function App() {
       }}
     >
       <TitleBar
-        sidebarOpen={layout.sidebarOpen}
         onToggleSidebar={() => layout.setSidebarOpen(!layout.sidebarOpen())}
+        onOpenAbout={() => openSettings("about")}
+        onNewConnection={openNew}
+        onImportConfig={importConfig}
+        onExportConfig={exportConfig}
         onOpenSettings={() => openSettings()}
         onSync={startQuickSync}
       />
@@ -1071,6 +1142,7 @@ function App() {
                 onOpenSession={addTab}
                 onNewSession={openNew}
                 onEditSession={(s) => openEdit(s)}
+                onDuplicateSession={duplicateSession}
                 onDeleteSession={requestDelete}
                 onMoveSession={moveSession}
                 onReorderRoot={applyRootOrder}
@@ -1328,6 +1400,25 @@ function App() {
               void runQuickSync(password, remember);
             }}
             onCancel={() => syncPromptOpen.set(false)}
+          />
+        )}
+      </If>
+
+      <If when={quitPromptOpen()}>
+        {() => (
+          <ConfirmDialog
+            title="关闭 FoxShell"
+            message={`已连接 ${quitPromptTabs()} 个选项卡或正在进行工作。\n关闭所有标签并结束程序？`}
+            confirmLabel="关闭并退出"
+            danger
+            onConfirm={() => {
+              quitPromptOpen.set(false);
+              resolveQuitRequest(true);
+            }}
+            onCancel={() => {
+              quitPromptOpen.set(false);
+              resolveQuitRequest(false);
+            }}
           />
         )}
       </If>

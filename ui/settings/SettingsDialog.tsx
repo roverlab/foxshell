@@ -58,14 +58,14 @@ function NavItem(props: { testID: string; label: string; icon: IconName; active:
         transitionTimingFunction: EASE,
       }}
     >
-      <View style={{ width: 16, height: 16, marginRight: 10 }}>
-        <Icon name={props.icon} size={15} color={props.active() ? C.text : hover() ? C.textSecondary : C.textMuted} />
+      <View style={{ width: 18, height: 18, marginRight: 10 }}>
+        <Icon name={props.icon} size={16} color={props.active() ? C.text : hover() ? C.textSecondary : C.textMuted} />
       </View>
       <Text
         style={{
           fontFamily: FONT_UI,
-          fontSize: 13,
-          lineHeight: 18,
+          fontSize: 14,
+          lineHeight: 20,
           fontWeight: props.active() ? 500 : 400,
           color: props.active() ? C.text : hover() ? C.textSecondary : C.textMuted,
         }}
@@ -193,6 +193,7 @@ export function SettingsDialog(props: {
   // until 保存 commits the draft to the live terminal palette and Storage.
   const terminalAppearanceDraft = createTerminalAppearanceDraft();
   const terminalAppearanceUi = createTerminalAppearanceController(terminalAppearanceDraft);
+  let terminalFontSave: (() => boolean) | null = null;
   // Save handler registered by the currently mounted sync page, so the
   // dialog's single footer 「保存」 commits sync settings too.
   let syncSave: (() => boolean) | null = null;
@@ -202,6 +203,7 @@ export function SettingsDialog(props: {
   const maxStepsInput = signal(String(props.initial.maxSteps > 0 ? props.initial.maxSteps : 20));
   const ignoreDevNull = signal(!props.initial.devNullRedirectHazard);
   const blacklist = signal<string[]>(normalizeBlacklistEntries(props.initial.blacklist));
+  const globalSecurityAccess = signal(!!props.initial.globalSecurityAccess);
   const blacklistInput = signal("");
   const execError = signal("");
   const manualInput = signal("");
@@ -446,6 +448,10 @@ export function SettingsDialog(props: {
       return;
     }
     if (tab() === "about") return;
+    if (tab() === "appearance") {
+      if (terminalFontSave && !terminalFontSave()) return;
+      return;
+    }
     if (tab() === "terminal") {
       terminalAppearanceDraft.commit();
       return;
@@ -471,6 +477,7 @@ export function SettingsDialog(props: {
       maxSteps: Math.round(steps),
       devNullRedirectHazard: !ignoreDevNull(),
       blacklist: normalizeBlacklistEntries(blacklist()),
+      globalSecurityAccess: globalSecurityAccess(),
     });
   };
 
@@ -663,7 +670,11 @@ export function SettingsDialog(props: {
                     </View>
               {tab() === "appearance" ? (
                 <SettingsPage>
-                  <AppearancePage />
+                  <AppearancePage
+                    registerSave={(fn) => {
+                      terminalFontSave = fn;
+                    }}
+                  />
                 </SettingsPage>
               ) : tab() === "terminal" ? (
                 <SettingsPage testID="terminal-appearance-scroll">
@@ -983,7 +994,7 @@ export function SettingsDialog(props: {
                             最大自动执行步数
                           </Text>
                           <Text style={{ marginTop: 2, fontFamily: FONT_UI, fontSize: 12, lineHeight: 18, color: C.textMuted, maxWidth: 380 }}>
-                            单次对话中 AI 可连续执行的最大命令数，默认 20 步。达到上限后需要你确认才会继续。
+                             单次提问中可与 AI 交互的最大次数，默认 20 步。达到上限后停止继续调用命令。
                           </Text>
                         </View>
                         <View
@@ -1048,6 +1059,19 @@ export function SettingsDialog(props: {
                           {execError()}
                         </Text>
                       ) : null}
+                    </View>
+
+                    {/* dev/null risk */}
+                    <View style={{ paddingLeft: 20, paddingRight: 20, paddingTop: 16, paddingBottom: 16, marginBottom: 12, backgroundColor: C.bgCard, borderWidth: 1, borderColor: C.border, borderRadius: R.xl, boxShadow: shadowSm(), flexDirection: "row", alignItems: "flex-start", justifyContent: "space-between", gap: 18 }}>
+                      <View style={{ flexGrow: 1, minWidth: 0, flexDirection: "column" }}>
+                        <Text style={{ fontFamily: FONT_UI, fontSize: 13, fontWeight: 600, lineHeight: 18, color: C.text }}>
+                          全局安全访问
+                        </Text>
+                        <Text style={{ marginTop: 2, fontFamily: FONT_UI, fontSize: 12, lineHeight: 18, color: C.textMuted, maxWidth: 400 }}>
+                          开启后新建的 AI 对话默认拥有全局安全访问权限，不再逐条确认命令；修改只影响新建的对话，已有对话仍沿用创建时的设置。
+                        </Text>
+                      </View>
+                      <Switch testID="ai-global-security-access" on={() => globalSecurityAccess()} onToggle={() => globalSecurityAccess.set(!globalSecurityAccess())} />
                     </View>
 
                     {/* dev/null risk */}

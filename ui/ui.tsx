@@ -586,31 +586,27 @@ export function IconTile(props: {
 }
 
 /**
- * The FoxShell product mark: a compact inverse-ink tile with the terminal
- * glyph. Shared by the title bar, the empty workspace and About so the brand
- * reads as one object everywhere.
+ * The FoxShell product mark: the supplied fox artwork, painted in the same
+ * primary text ink as the surrounding title. Shared by the sidebar brand row
+ * and About so the brand reads as one object everywhere.
  */
-export function BrandMark(props: { size?: number; style?: any }) {
+export function BrandMark(props: { size?: number; style?: any; testID?: string }) {
   const box = () => props.size ?? 28;
-  const glyph = () => Math.round(box() * 0.54);
   return (
     <View
+      testID={props.testID}
       style={[
         {
           width: box(),
           height: box(),
-          borderRadius: Math.max(6, Math.round(box() * 0.27)),
-          backgroundColor: C.brandTop,
-          borderWidth: 0,
-          boxShadow: shadowXs(),
+          flexShrink: 0,
           alignItems: "center",
           justifyContent: "center",
-          flexShrink: 0,
         },
         props.style ?? {},
       ]}
     >
-      <Icon name="square-terminal" size={glyph()} color={C.brandInk} />
+      <Icon name="fox-mark" size={box()} color={C.text} />
     </View>
   );
 }

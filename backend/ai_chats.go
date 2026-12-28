@@ -586,6 +586,7 @@ type aiChatStoredConversation struct {
 	ChatProvider   string            `json:"chatProvider"`
 	ChatModel      string            `json:"chatModel"`
 	AgentSessionID string            `json:"agentSessionId"`
+	SecurityAccess *bool             `json:"securityAccess,omitempty"`
 	Messages       []json.RawMessage `json:"messages"`
 	CreatedAt      int64             `json:"createdAt"`
 	UpdatedAt      int64             `json:"updatedAt"`
@@ -602,6 +603,7 @@ type aiChatWindowResponse struct {
 	ChatProvider   string            `json:"chatProvider"`
 	ChatModel      string            `json:"chatModel"`
 	AgentSessionID string            `json:"agentSessionId"`
+	SecurityAccess *bool             `json:"securityAccess,omitempty"`
 	CreatedAt      int64             `json:"createdAt"`
 	UpdatedAt      int64             `json:"updatedAt"`
 	Entries        []json.RawMessage `json:"entries"`
@@ -622,6 +624,7 @@ type aiChatConversationUpdate struct {
 	ChatProvider   *string            `json:"chatProvider,omitempty"`
 	ChatModel      *string            `json:"chatModel,omitempty"`
 	AgentSessionID *string            `json:"agentSessionId,omitempty"`
+	SecurityAccess *bool              `json:"securityAccess,omitempty"`
 	CreatedAt      *int64             `json:"createdAt,omitempty"`
 	UpdatedAt      *int64             `json:"updatedAt,omitempty"`
 	EntryStart     *int               `json:"entryStart,omitempty"`
@@ -711,8 +714,9 @@ func loadAIChatWindowFromDir(root, sid, cid string, before, maxEntries, maxBytes
 	turns, steps := 0, 0
 	for _, raw := range stored.Entries {
 		var e struct {
-			Kind string `json:"kind"`
-			Role string `json:"role"`
+			Kind      string `json:"kind"`
+			Role      string `json:"role"`
+			ModelCall bool   `json:"modelCall"`
 		}
 		if json.Unmarshal(raw, &e) != nil {
 			continue
@@ -720,7 +724,7 @@ func loadAIChatWindowFromDir(root, sid, cid string, before, maxEntries, maxBytes
 		switch {
 		case e.Kind == "message" && e.Role == "user":
 			turns++
-		case e.Kind == "command":
+		case e.Kind == "message" && e.Role == "assistant" && e.ModelCall:
 			steps++
 		}
 	}
@@ -732,6 +736,7 @@ func loadAIChatWindowFromDir(root, sid, cid string, before, maxEntries, maxBytes
 		ChatProvider:   stored.ChatProvider,
 		ChatModel:      stored.ChatModel,
 		AgentSessionID: stored.AgentSessionID,
+		SecurityAccess: stored.SecurityAccess,
 		CreatedAt:      stored.CreatedAt,
 		UpdatedAt:      stored.UpdatedAt,
 		Entries:        entries,
@@ -859,6 +864,9 @@ func updateAIChatConversationToDir(root, sid, cid, patch string) error {
 	}
 	if update.AgentSessionID != nil {
 		stored.AgentSessionID = *update.AgentSessionID
+	}
+	if update.SecurityAccess != nil {
+		stored.SecurityAccess = update.SecurityAccess
 	}
 	if update.CreatedAt != nil {
 		stored.CreatedAt = *update.CreatedAt

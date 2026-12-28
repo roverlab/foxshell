@@ -92,7 +92,8 @@ function restoredConversationFromWindow(
   // default that was active when the app loaded, then keep it independent.
   if (win.chatProvider !== "" && win.chatModel !== "") {
     c.chatProvider = win.chatProvider;
-    c.chatModel = win.chatModel;
+  c.chatModel = win.chatModel;
+  if (win.securityAccess !== undefined) c.securityAccess = win.securityAccess;
   }
   c.title = win.title || CONVERSATION_DEFAULT_TITLE;
   c.entries = win.entries;
@@ -262,6 +263,7 @@ export function createAIController(ctx: AIContext): AIController {
     ensureSessionChats(sid);
     const cur = configSig();
     const fresh = blankConversation(newUUID(), aiNewAgentSession(), Date.now(), cur.chatProvider, cur.chatModel);
+    fresh.securityAccess = cur.globalSecurityAccess;
     clearHistory();
     pendingSig.set({ ...pendingSig(), [viewId]: fresh });
     viewsSig.set({ ...views, [viewId]: { sessionId: sid, activeId: fresh.id } });
@@ -290,6 +292,7 @@ export function createAIController(ctx: AIContext): AIController {
           chatProvider: conversation.chatProvider,
           chatModel: conversation.chatModel,
           agentSessionId: conversation.agentSessionId,
+          securityAccess: conversation.securityAccess,
           createdAt: conversation.createdAt,
           updatedAt: conversation.updatedAt,
           entryStart: conversation.entryStart,
@@ -578,6 +581,7 @@ export function createAIController(ctx: AIContext): AIController {
       maxSteps: Number.isFinite(rawSteps) && rawSteps >= 1 ? Math.min(1000, Math.round(rawSteps)) : 20,
       devNullRedirectHazard: !!cfg.devNullRedirectHazard,
       blacklist: normalizeBlacklistEntries(cfg.blacklist),
+      globalSecurityAccess: !!cfg.globalSecurityAccess,
     });
     toast.show("AI 配置已保存");
   };
@@ -666,6 +670,7 @@ export function createAIController(ctx: AIContext): AIController {
     const id = newUUID();
     const cur = configSig();
     const fresh = blankConversation(id, aiNewAgentSession(), Date.now(), cur.chatProvider, cur.chatModel);
+    fresh.securityAccess = cur.globalSecurityAccess;
     pendingSig.set({ ...pendingSig(), [viewId]: fresh });
     viewsSig.set({ ...viewsSig(), [viewId]: { sessionId: sid, activeId: fresh.id } });
     unloadDormantConversations(sid);
@@ -851,7 +856,7 @@ export function createAIController(ctx: AIContext): AIController {
           updatedAt: Date.now(),
           entries: [
             ...c.entries,
-            { id: assistantEntryId, kind: "message", role: "assistant", content: "", streaming: true },
+            { id: assistantEntryId, kind: "message", role: "assistant", content: "", streaming: true, modelCall: true },
           ],
         }),
         false,
@@ -1121,7 +1126,7 @@ export function createAIController(ctx: AIContext): AIController {
           continue;
         }
 
-        const full = fullAccessSig();
+        const full = fullAccessSig() || activeConversation()?.securityAccess === true;
         let reasons: string[] = [];
         let needsConfirm = false;
         if (!full) {
@@ -1422,8 +1427,8 @@ export function createAIController(ctx: AIContext): AIController {
     unloadSessionIfIdle(sid);
   };
 
-  // Once no tab and no selected-session browse view refer to a session, its
-  // parsed conversations are dropped; viewing it again reloads from disk.
+  // Once no tab refers to a session, its parsed conversations are dropped;
+  // viewing it again reloads from disk.
   const unloadSessionIfIdle = (sid: string): void => {
     if (!sid || ctx.sessionId() === sid) return;
     const views = viewsSig();
@@ -1455,17 +1460,12 @@ export function createAIController(ctx: AIContext): AIController {
     loadedSessions.delete(sid);
   };
 
-  // A virtual "browse:<session>" scope only exists while no tab of that saved
-  // session is active. Leaving it releases its claim like closing a tab would.
   let currentViewId = "";
   const activateView = () => {
     const sid = ctx.sessionId();
     const viewId = ctx.viewId();
     const page = historySig();
     if (page && (page.sessionId !== sid || page.viewId !== viewId)) clearHistory();
-    if (currentViewId !== "" && currentViewId !== viewId && currentViewId.indexOf("browse:") === 0) {
-      dropTab(currentViewId);
-    }
     currentViewId = viewId;
     if (sid && viewId) ensureView(viewId, sid);
     const connId = sid ? ctx.execTabId(sid) : "";

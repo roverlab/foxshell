@@ -373,7 +373,7 @@ func TestS3SyncPushListPullRollbackDelete(t *testing.T) {
 		t.Fatalf("S3 wrong sync password error = %v", err)
 	}
 
-	restored, err := syncRollbackVersion(ctx, cfg, first.VersionId)
+	restored, err := syncRollbackVersion(ctx, cfg, first.VersionId, nil)
 	if err != nil {
 		t.Fatalf("S3 rollback: %v", err)
 	}

@@ -1,16 +1,18 @@
 // Version management embedded in the Sync settings page. GitHub Gist history
 // comes from REST revisions; WebDAV and S3 history is each backend's listing of
-// timestamp-named snapshot files/objects. Rolling back restores a snapshot and
-// pushes it as a new version; snapshot versions can also be deleted.
+// timestamp-named snapshot files/objects. Rolling back restores a snapshot to
+// the local machine only (no cloud merge or push); snapshot versions can also
+// be deleted.
 import { effect, signal, Text, untracked, View } from "nsgo";
-import { syncDeleteVersion, syncPush, syncRollbackVersion, syncVersions, type SyncConfig, type SyncVersion } from "xshell";
-import { C, FS, FONT_MONO, FONT_UI } from "../theme";
+import { Checkbox } from "nsgo/ui";
+import { syncDeleteVersion, syncRollbackVersion, syncVersions, type SyncConfig, type SyncVersion } from "xshell";
+import { C, FS, FONT_MONO, FONT_UI, R, shadowMenu } from "../theme";
 import { Badge, IconTile, SECTION_CAPTION, SectionLabel, UiButton } from "../ui";
 import { ConfirmDialog } from "../components/Dialog";
 import { Icon } from "../icons";
 import { toast } from "../toast";
 import { syncConfigReady, syncSnapshotProviderLabel, type SyncProviderId } from "../syncConfig";
-import { syncStatus } from "../syncStatus";
+import { FULL_SYNC_SCOPE, SYNC_SCOPE_ITEMS, type SyncScope } from "../syncScope";
 import { Card, Row } from "./cards";
 import { syncDataChanged } from "./SyncPage";
 
@@ -40,6 +42,7 @@ export function VersionManager(props: {
   const busy = signal(""); // "" | "load" | "rollback" | "delete"
   const loadError = signal("");
   const rollbackTarget = signal<SyncVersion | null>(null);
+  const restoreScope = signal<SyncScope>(FULL_SYNC_SCOPE);
   const deleteTarget = signal<SyncVersion | null>(null);
   let loadSeq = 0;
 
@@ -110,22 +113,18 @@ export function VersionManager(props: {
     }
     busy.set("rollback");
     try {
-      const restored = await syncRollbackVersion(cfg, target.id ?? "");
+      const restored = await syncRollbackVersion(cfg, target.id ?? "", restoreScope());
       syncDataChanged.set(syncDataChanged() + 1);
-      try {
-        await syncPush(cfg);
-        syncStatus.succeed();
-        await loadVersions(false);
-        toast.show(
-          `已回撤到版本 ${restored.shortID || target.shortID || ""}，并作为最新版本推送：${restored.sessions} 个连接、${restored.keys} 个密钥、${restored.providers} 个 AI 供应商`,
-          "success",
-        );
-      } catch (pushError) {
-        await loadVersions(false);
-        toast.show(`已回撤到本地版本 ${target.shortID || ""}，但推送回云端失败：${errText(pushError)}`, "error");
-      }
+      const parts: string[] = [];
+      if (restoreScope().sessions) parts.push(`${restored.sessions} 个连接`);
+      if (restoreScope().keys) parts.push(`${restored.keys} 个密钥`);
+      if (restoreScope().models) parts.push(`${restored.providers} 个 AI 供应商`);
+      toast.show(
+        `已恢复到本地版本 ${restored.shortID || target.shortID || ""}：${parts.join("、") || "未选择覆盖范围"}（未推送到云端）`,
+        "success",
+      );
     } catch (e) {
-      toast.show(`回撤失败：${errText(e)}`, "error");
+      toast.show(`恢复历史版本失败：${errText(e)}`, "error");
     } finally {
       busy.set("");
     }
@@ -153,8 +152,8 @@ export function VersionManager(props: {
       <SectionLabel label="版本管理" style={SECTION_CAPTION} />
       <Text style={{ marginBottom: 10, fontFamily: FONT_UI, fontSize: 12, lineHeight: 18, color: C.textMuted }}>
         {isSnapshot()
-          ? `每次推送都会在 ${providerLabel()} 中新建一个以时间命名的同步${isS3() ? "对象" : "文件"}；版本列表直接来自云端列表，可回撤到任意版本，也可删除不再需要的版本。`
-          : "云端同步目标保留每次推送的版本快照，可回撤到任意历史版本。回撤会恢复本地数据，并作为最新版本推送。"}
+          ? `每次推送都会在 ${providerLabel()} 中新建一个以时间命名的同步${isS3() ? "对象" : "文件"}；版本列表直接来自云端列表，可恢复到任意本地版本，也可删除不再需要的版本。`
+          : "云端同步目标保留每次推送的版本快照，可恢复到任意历史版本。恢复只替换本机数据，不会合并或推送到云端。"}
       </Text>
       <Card>
         <Row
@@ -168,10 +167,10 @@ export function VersionManager(props: {
             : props.provider() === "github" && String(props.config().gistId ?? "").trim() === ""
               ? "首次推送会自动创建同步目标与初始版本。"
               : !hasPassword()
-                ? "填写同步密码后才能回撤历史版本。"
+                ? "填写同步密码后才能恢复历史版本。"
                 : isSnapshot()
-                  ? `版本直接列出 ${providerLabel()} 中的时间命名同步${isS3() ? "对象" : "文件"}；可回撤或删除任意版本。`
-                  : "选择任意历史版本可回撤回其对应的连接、密钥与 AI 供应商配置。"}
+                  ? `版本直接列出 ${providerLabel()} 中的时间命名同步${isS3() ? "对象" : "文件"}；可恢复到本地或删除任意版本。`
+                  : "选择任意历史版本可将其对应的连接、密钥与 AI 供应商配置恢复到本机。"}
           last={versions().length === 0 && loadError() === ""}
           descTestID="version-config-hint"
         >
@@ -202,7 +201,7 @@ export function VersionManager(props: {
                 ? "推送一次后，S3 Bucket 同步前缀下的时间命名对象会显示在这里。"
                 : props.provider() === "webdav"
                   ? "推送一次后，WebDAV 目录中的时间命名同步文件会显示在这里。"
-                  : "推送一次后，这里会显示可回撤的版本记录。"}
+                  : "推送一次后，这里会显示可恢复的版本记录。"}
             </Text>
           </View>
         ) : (
@@ -241,12 +240,15 @@ export function VersionManager(props: {
                   </View>
                   <UiButton
                     testID={`version-rollback-${v().shortID ?? ""}`}
-                    label="回撤"
+                    label="恢复"
                     size="sm"
                     variant="secondary"
                     icon="rotate-ccw"
                     disabled={busy() !== ""}
-                    onPress={() => rollbackTarget.set(v())}
+                    onPress={() => {
+                      restoreScope.set(FULL_SYNC_SCOPE);
+                      rollbackTarget.set(v());
+                    }}
                   />
                   {isSnapshot() ? (
                     <UiButton
@@ -271,7 +273,7 @@ export function VersionManager(props: {
           <Icon name="refresh-cw" size={12} color={C.accent} />
           <Text style={{ fontFamily: FONT_UI, fontSize: 11, lineHeight: 16, color: C.textMuted }}>
             {busy() === "rollback"
-              ? "正在回撤并推送…"
+              ? "正在恢复到本机…"
               : busy() === "delete"
                 ? "正在删除版本…"
                 : isSnapshot()
@@ -282,14 +284,38 @@ export function VersionManager(props: {
       ) : null}
 
       {rollbackTarget() ? (
-        <ConfirmDialog
-          title="回撤到历史版本"
-          message={`将用版本 ${rollbackTarget()!.shortID ?? ""}（${formatVersionTime(rollbackTarget()!.createdAt ?? "")}）替换本机的连接、密钥与 AI 供应商配置，并作为最新版本推送到云端。`}
-          confirmLabel="回撤并推送"
-          danger
-          onConfirm={() => void doRollback()}
-          onCancel={() => rollbackTarget.set(null)}
-        />
+        <View testID="restore-scope-picker" style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0, zIndex: 120, alignItems: "center", justifyContent: "center", backgroundColor: "rgba(0,0,0,0.45)" }}>
+          <View style={{ width: 380, borderRadius: R.xl, borderWidth: 1, borderColor: C.border, backgroundColor: C.bgOverlay, boxShadow: shadowMenu(), padding: 18, flexDirection: "column", gap: 12 }}>
+            <Text style={{ fontFamily: FONT_UI, fontSize: 15, fontWeight: 600, lineHeight: 22, color: C.text }}>
+              恢复到历史版本
+            </Text>
+            <Text style={{ fontFamily: FONT_UI, fontSize: 12, lineHeight: 18, color: C.textMuted }}>
+              {`版本 ${rollbackTarget()!.shortID ?? ""}（${formatVersionTime(rollbackTarget()!.createdAt ?? "")}）：选择要覆盖的本机内容，默认全选；与同步范围相互独立，仅恢复到本地、不会推送到云端。`}
+            </Text>
+            <View style={{ flexDirection: "column", gap: 8 }}>
+              {SYNC_SCOPE_ITEMS.map((item) => (
+                <View testID={`restore-scope-item-${item.key}`} style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+                  <Checkbox
+                    testID={`restore-scope-${item.key}`}
+                    text={item.label}
+                    checked={restoreScope()[item.key]}
+                    onChange={({ checked }) => restoreScope.set({ ...restoreScope(), [item.key]: checked })}
+                  />
+                </View>
+              ))}
+            </View>
+            <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8, marginTop: 4 }}>
+              <UiButton testID="restore-scope-cancel" label="取消" size="sm" variant="secondary" onPress={() => rollbackTarget.set(null)} />
+              <UiButton
+                testID="restore-scope-confirm"
+                label="恢复到本机"
+                size="sm"
+                variant="primary"
+                onPress={() => void doRollback()}
+              />
+            </View>
+          </View>
+        </View>
       ) : null}
 
       {deleteTarget() ? (

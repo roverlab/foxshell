@@ -62,6 +62,9 @@ type AIConfig struct {
 	// Blacklist lists command names (or path.Match patterns) that always
 	// require manual confirmation. Empty means no blacklist entries.
 	Blacklist []string `json:"blacklist"`
+	// GlobalSecurityAccess enables global secure command access for newly
+	// created conversations only; existing conversations keep their snapshot.
+	GlobalSecurityAccess bool `json:"globalSecurityAccess"`
 }
 
 // AIShellEnv describes the shell environment the assistant is attached to.
@@ -248,6 +251,7 @@ func normalizeAIConfig(cfg AIConfig) AIConfig {
 		MaxSteps:              maxSteps,
 		DevNullRedirectHazard: cfg.DevNullRedirectHazard,
 		Blacklist:             blacklist,
+		GlobalSecurityAccess:  cfg.GlobalSecurityAccess,
 	}
 }
 

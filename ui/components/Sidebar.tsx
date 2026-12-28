@@ -10,15 +10,16 @@ import { C, EASE, FS, FONT_MONO, FONT_UI, layout, motion, R, scrollTheme, shadow
 import { uiKey, type Session } from "../data";
 import { groupNameFromToken, groupToken, sessionIdFromToken, sessionToken } from "../sidebarOrder";
 import { Icon } from "../icons";
-import { Badge, EmptyHeading, FieldBox, INPUT_TEXT, UiIconButton, WorkspaceBar, WorkspaceTitle } from "../ui";
+import { BrandMark, EmptyHeading, FieldBox, INPUT_TEXT, UiIconButton, WorkspaceBar, WorkspaceTitle } from "../ui";
 
-const GROUP_H = 26;
-// Session rows keep their 29px visible height and add a 1px breathing gap
-// above and below. The outer slot is what drag animations translate, so every
-// session slot has the same 31px pitch.
-const SESSION_H = 29;
-const SESSION_GAP = 1;
-const SESSION_SLOT_H = SESSION_H + SESSION_GAP * 2;
+// 每行都有独立的上下呼吸间距（ROW_GAP）：会话行可见高度 32px、分组标题 32px，
+// 外层槽位 = 可见高度 + 上下间距。外层槽位是拖动动画位移、命中与落点几何的
+// 统一单位；会话槽位间距 34px，分组槽位间距 34px。
+const GROUP_H = 32;
+const ROW_GAP = 1;
+const SESSION_H = 32;
+const SESSION_SLOT_H = SESSION_H + ROW_GAP * 2;
+const GROUP_SLOT_H = GROUP_H + ROW_GAP * 2;
 // Neighbour rows begin easing toward the free slot shortly before the dragged
 // row crosses their center, then reach the full slot at the crossing.
 const DRAG_RAMP = 20;
@@ -91,7 +92,7 @@ function buildRows(
 }
 
 function treeRowHeight(row: TreeRowData): number {
-  return row.kind === "group" ? GROUP_H : SESSION_SLOT_H;
+  return row.kind === "group" ? GROUP_SLOT_H : SESSION_SLOT_H;
 }
 
 function treeGeometry(rows: TreeRowData[]): TreeGeometry {
@@ -151,7 +152,7 @@ function rootItemGeometry(rows: TreeRowData[], heights: number[], tops: number[]
         rowStart: i,
         rowEnd: end,
         height: bottom - top,
-        center: top + GROUP_H / 2,
+        center: top + GROUP_SLOT_H / 2,
       });
       continue;
     }
@@ -204,7 +205,7 @@ function resolveSessionDrop(
   for (let i = 0; i < rows.length; i++) {
     if (rows[i].kind !== "group") continue;
     const headerTop = tops[i];
-    const headerBottom = headerTop + GROUP_H;
+    const headerBottom = headerTop + GROUP_SLOT_H;
     let end = i + 1;
     while (end < rows.length && !isRootRow(rows[end])) end += 1;
     const blockEnd = end < rows.length ? tops[end] : total;
@@ -266,6 +267,8 @@ function GroupRow(props: {
       onMouseLeave={() => hover.set(false)}
       style={{
         height: GROUP_H,
+        marginTop: ROW_GAP,
+        marginBottom: ROW_GAP,
         flexDirection: "row",
         alignItems: "stretch",
         flexShrink: 0,
@@ -296,8 +299,6 @@ function GroupRow(props: {
           flexDirection: "row",
           alignItems: "center",
           paddingLeft: 8,
-          paddingTop: 8,
-          paddingBottom: 2,
         }}
       >
         <View
@@ -353,8 +354,6 @@ function GroupRow(props: {
           flexDirection: "row",
           alignItems: "center",
           paddingRight: 8,
-          paddingTop: 8,
-          paddingBottom: 2,
           gap: 6,
         }}
       >
@@ -455,8 +454,8 @@ function EmptyGroupRow(props: {
       style={{
         height: SESSION_SLOT_H,
         width: "100%",
-        paddingTop: SESSION_GAP,
-        paddingBottom: SESSION_GAP,
+        paddingTop: ROW_GAP,
+        paddingBottom: ROW_GAP,
         flexShrink: 0,
         transform: [{ translateY: props.offset() }],
       }}
@@ -491,6 +490,7 @@ function SessionRow(props: {
   onSelect: (id: string) => void;
   onOpenSession: (s: Session) => void;
   onEditSession: (s: Session) => void;
+  onDuplicateSession: (s: Session) => void;
   onDeleteSession: (s: Session) => void;
 }) {
   const hover = signal(false);
@@ -506,8 +506,8 @@ function SessionRow(props: {
       style={{
         height: SESSION_SLOT_H,
         width: "100%",
-        paddingTop: SESSION_GAP,
-        paddingBottom: SESSION_GAP,
+        paddingTop: ROW_GAP,
+        paddingBottom: ROW_GAP,
         flexShrink: 0,
         transform: [{ translateY: dragging() ? dragY : props.offset() }],
         zIndex: dragging() ? 20 : 0,
@@ -618,6 +618,15 @@ function SessionRow(props: {
         }}
       />
       <MenuItem
+        testID="session-menu-duplicate"
+        text="复制连接"
+        icon="copy"
+        onSelect={() => {
+          const s = session();
+          if (s) props.onDuplicateSession(s);
+        }}
+      />
+      <MenuItem
         testID="session-menu-delete"
         text="删除连接"
         icon="trash"
@@ -662,6 +671,43 @@ function MoreMenuItem(props: { testID: string; label: string; icon: "folder" | "
   );
 }
 
+/** 侧栏顶部的产品标识：狐狸标识 + FoxShell 字标。 */
+function SidebarBrand() {
+  return (
+    <View
+      testID="sidebar-brand"
+      style={{
+        flexDirection: "row",
+        alignItems: "center",
+        flexShrink: 0,
+        paddingLeft: 12,
+        paddingRight: 8,
+        paddingTop: 12,
+        paddingBottom: 8,
+        gap: 7,
+      }}
+    >
+      <BrandMark size={24} testID="sidebar-brand-mark" />
+      <Text
+        testID="sidebar-brand-name"
+        style={{
+          numberOfLines: 1,
+          textOverflow: "ellipsis",
+          fontFamily: FONT_UI,
+          fontSize: 18,
+          fontWeight: 700,
+          lineHeight: 24,
+          letterSpacing: -0.2,
+          color: C.text,
+          flexShrink: 1,
+        }}
+      >
+        FoxShell
+      </Text>
+    </View>
+  );
+}
+
 export function Sidebar(props: {
   sessions: () => Session[];
   rootOrder: () => string[];
@@ -672,6 +718,7 @@ export function Sidebar(props: {
   onOpenSession: (s: Session) => void;
   onNewSession: () => void;
   onEditSession: (s: Session) => void;
+  onDuplicateSession: (s: Session) => void;
   onDeleteSession: (s: Session) => void;
   onMoveSession: (id: string, group: string, index: number, rootOrder?: string[]) => void;
   onReorderRoot: (order: string[]) => void;
@@ -682,6 +729,7 @@ export function Sidebar(props: {
 }) {
   const collapsed = layout.collapsedGroups;
   const query = signal("");
+  const searchOpen = signal(false);
   const blankMenuOpen = signal(false);
   const hoverMore = signal(false);
   const moreOpen = signal(false);
@@ -955,45 +1003,59 @@ export function Sidebar(props: {
         overflow: "hidden",
       }}
     >
-      {/* 顶部标题 */}
-      <WorkspaceBar style={{ paddingLeft: 14, paddingRight: 12, gap: 8 }}>
-        <WorkspaceTitle label="连接" />
-        <Badge label={String(props.sessions().length)} />
-      </WorkspaceBar>
+      {/* 顶部产品标识（参考布局的左上角品牌区）。 */}
+      <SidebarBrand />
 
-      {/* 搜索框 */}
-      <FieldBox
-        grow={false}
-        style={{
-          flexShrink: 0,
-          marginLeft: 10,
-          marginRight: 10,
-          marginBottom: 10,
-          paddingLeft: 11,
-          paddingRight: 6,
-          gap: 8,
-        }}
-      >
-        <Icon name="search" size={14} color={C.textMuted} />
-        <Input
-          testID="session-search"
-          accessibilityLabel="搜索连接"
-          value={query()}
-          placeholder="搜索连接…"
-          onChange={(e) => query.set(e.value)}
-          style={INPUT_TEXT()}
-        />
-        {query() !== "" ? (
+      {/* 顶部标题：搜索默认隐藏，点右侧搜索按钮后整行切换为搜索框。 */}
+      {searchOpen() ? (
+        <WorkspaceBar style={{ paddingLeft: 10, paddingRight: 8, gap: 6 }}>
+          <FieldBox
+            grow={false}
+            style={{
+              flexGrow: 1,
+              flexShrink: 1,
+              height: 30,
+              paddingLeft: 11,
+              paddingRight: 4,
+              gap: 8,
+            }}
+          >
+            <Icon name="search" size={14} color={C.textMuted} />
+            <Input
+              testID="session-search"
+              accessibilityLabel="搜索连接"
+              value={query()}
+              placeholder="搜索会话"
+              onChange={(e) => query.set(e.value)}
+              style={INPUT_TEXT()}
+            />
+            <UiIconButton
+              testID="search-close"
+              label="关闭搜索"
+              icon="x"
+              size={22}
+              iconSize={12}
+              onPress={() => {
+                query.set("");
+                searchOpen.set(false);
+              }}
+            />
+          </FieldBox>
+        </WorkspaceBar>
+      ) : (
+        <WorkspaceBar style={{ paddingLeft: 14, paddingRight: 10, gap: 8 }}>
+          <WorkspaceTitle label="连接" />
+          <View style={{ flexGrow: 1 }} />
           <UiIconButton
-            testID="search-clear"
-            label="清空搜索"
-            icon="x"
-            size={22}
-            iconSize={12}
-            onPress={() => query.set("")}
+            testID="session-search-open"
+            label="搜索连接"
+            icon="search"
+            size={24}
+            iconSize={14}
+            onPress={() => searchOpen.set(true)}
           />
-        ) : null}
-      </FieldBox>
+        </WorkspaceBar>
+      )}
 
       {/* 会话树：右键分组管理该分组或新建连接/分组，右键空白处新建连接/分组。 */}
       <ContextMenu
@@ -1005,9 +1067,9 @@ export function Sidebar(props: {
           <Scroll
             testID="session-tree"
             scrollbar={scrollTheme()}
-            style={{ flexGrow: 1, minHeight: 0, backgroundColor: "transparent", paddingLeft: 8, paddingRight: 8, paddingTop: 0, paddingBottom: 12 }}
+            style={{ flexGrow: 1, minHeight: 0, backgroundColor: "transparent", paddingLeft: 8, paddingRight: 8, paddingTop: 2, paddingBottom: 12 }}
           >
-            <View style={{ flexDirection: "column" }}>
+            <View style={{ flexDirection: "column", paddingTop: 4 }}>
               {rows().map((row) => {
                 const current = () => {
                   const all = rows();
@@ -1047,6 +1109,7 @@ export function Sidebar(props: {
                     onSelect={props.onSelect}
                     onOpenSession={props.onOpenSession}
                     onEditSession={props.onEditSession}
+                    onDuplicateSession={props.onDuplicateSession}
                     onDeleteSession={props.onDeleteSession}
                   />
                 );
