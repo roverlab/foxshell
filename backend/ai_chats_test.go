@@ -1,6 +1,7 @@
 package backend
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -141,5 +142,149 @@ func TestAIChatsEnvOverride(t *testing.T) {
 	convData, err := os.ReadFile(filepath.Join(root, sid, cid+".json"))
 	if err != nil || !isSealedLocalData(convData) || strings.Contains(string(convData), "env-marker") {
 		t.Fatalf("custom conversation file is not encrypted: %v", err)
+	}
+}
+
+func TestAIChatSessionScopedLoadAndSave(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "chats")
+	sid1, sid2, missing := uuid.NewString(), uuid.NewString(), uuid.NewString()
+	c1, c2 := uuid.NewString(), uuid.NewString()
+	e1, e2 := uuid.NewString(), uuid.NewString()
+	entry1 := fmt.Sprintf(`{"id":%q,"title":"one","entries":[{"id":%q,"kind":"message","content":"session-one"}],"draft":""}`, c1, e1)
+	entry2 := fmt.Sprintf(`{"id":%q,"title":"two","entries":[{"id":%q,"kind":"message","content":"session-two"}],"draft":""}`, c2, e2)
+	combined := fmt.Sprintf(`{"version":1,"sessions":{%q:[%s],%q:[%s]}}`, sid1, entry1, sid2, entry2)
+	want1 := fmt.Sprintf(`{"version":1,"sessions":{%q:[%s]}}`, sid1, entry1)
+	want2 := fmt.Sprintf(`{"version":1,"sessions":{%q:[%s]}}`, sid2, entry2)
+	if err := saveAIChatsToDir(root, combined); err != nil {
+		t.Fatalf("save seed: %v", err)
+	}
+	if got, err := loadAIChatSessionFromDir(root, sid1); err != nil || got != want1 {
+		t.Fatalf("load session 1 = %q, %v; want %q", got, err, want1)
+	}
+	if got, err := loadAIChatSessionFromDir(root, sid2); err != nil || got != want2 {
+		t.Fatalf("load session 2 = %q, %v; want %q", got, err, want2)
+	}
+	if got, err := loadAIChatSessionFromDir(root, missing); err != nil || got != "" {
+		t.Fatalf("missing session = %q, %v; want empty", got, err)
+	}
+	sid2ConvBefore, err := os.ReadFile(filepath.Join(root, sid2, c2+".json"))
+	if err != nil {
+		t.Fatalf("read session 2 conversation: %v", err)
+	}
+	sid2IndexBefore, err := os.ReadFile(filepath.Join(root, sid2, aiChatIndexFileName))
+	if err != nil {
+		t.Fatalf("read session 2 index: %v", err)
+	}
+
+	entry1b := fmt.Sprintf(`{"id":%q,"title":"one-updated","entries":[{"id":%q,"kind":"message","content":"session-one-v2"}],"draft":""}`, c1, uuid.NewString())
+	updated1 := fmt.Sprintf(`{"version":1,"sessions":{%q:[%s]}}`, sid1, entry1b)
+	if err := saveAIChatSessionToDir(root, sid1, updated1); err != nil {
+		t.Fatalf("save session 1: %v", err)
+	}
+	if got, err := loadAIChatSessionFromDir(root, sid1); err != nil || got != updated1 {
+		t.Fatalf("load updated session 1 = %q, %v; want %q", got, err, updated1)
+	}
+	if got, err := loadAIChatSessionFromDir(root, sid2); err != nil || got != want2 {
+		t.Fatalf("session 2 changed after saving session 1: %q, %v", got, err)
+	}
+	sid2ConvAfter, _ := os.ReadFile(filepath.Join(root, sid2, c2+".json"))
+	sid2IndexAfter, _ := os.ReadFile(filepath.Join(root, sid2, aiChatIndexFileName))
+	if !bytes.Equal(sid2ConvBefore, sid2ConvAfter) || !bytes.Equal(sid2IndexBefore, sid2IndexAfter) {
+		t.Fatal("saving session 1 rewrote session 2's files")
+	}
+
+	if err := saveAIChatSessionToDir(root, sid2, want1); err == nil {
+		t.Fatal("saving a document for another session was accepted")
+	}
+	if _, err := loadAIChatSessionFromDir(root, "../escape"); err == nil {
+		t.Fatal("non-UUID session id was accepted")
+	}
+	if err := saveAIChatSessionToDir(root, sid1, `{"version":1,"sessions":{}}`); err != nil {
+		t.Fatalf("clear session 1: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, sid1)); !os.IsNotExist(err) {
+		t.Fatalf("cleared session folder still exists: %v", err)
+	}
+	if got, err := loadAIChatSessionFromDir(root, sid2); err != nil || got != want2 {
+		t.Fatalf("session 2 changed after clearing session 1: %q, %v", got, err)
+	}
+}
+
+func TestAIChatConversationLazyStore(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "chats")
+	sid := uuid.NewString()
+	c1, c2 := uuid.NewString(), uuid.NewString()
+	conv1 := fmt.Sprintf(`{"id":%q,"title":"first","createdAt":10,"updatedAt":20,"entries":[{"id":%q,"kind":"message","role":"user","content":"one"}],"draft":"draft-one"}`, c1, uuid.NewString())
+	conv2 := fmt.Sprintf(`{"id":%q,"title":"second","createdAt":30,"updatedAt":40,"entries":[{"id":%q,"kind":"message","role":"user","content":"two"},{"id":%q,"kind":"command","command":"uname","output":"Linux","status":"done","exitCode":0}],"draft":""}`, c2, uuid.NewString(), uuid.NewString())
+	seed := fmt.Sprintf(`{"version":1,"sessions":{%q:[%s,%s]}}`, sid, conv1, conv2)
+	if err := saveAIChatsToDir(root, seed); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	indexJSON, err := loadAIChatSessionIndexFromDir(root, sid)
+	if err != nil {
+		t.Fatalf("load index: %v", err)
+	}
+	var index aiChatIndex
+	if err := json.Unmarshal([]byte(indexJSON), &index); err != nil || index.Version != 1 || len(index.Conversations) != 2 {
+		t.Fatalf("index = %s, %v", indexJSON, err)
+	}
+	if index.Conversations[0].ID != c1 || index.Conversations[1].ID != c2 || index.Conversations[1].EntryCount != 2 {
+		t.Fatalf("index entries = %+v", index.Conversations)
+	}
+	only1, err := loadAIChatConversationFromDir(root, sid, c1)
+	wantOnly1 := fmt.Sprintf(`{"version":1,"sessions":{%q:[%s]}}`, sid, conv1)
+	if err != nil || only1 != wantOnly1 {
+		t.Fatalf("load conversation 1 = %q, %v; want %q", only1, err, wantOnly1)
+	}
+	c2File := filepath.Join(root, sid, c2+".json")
+	c2Before, err := os.ReadFile(c2File)
+	if err != nil {
+		t.Fatalf("read conversation 2: %v", err)
+	}
+
+	updated1 := fmt.Sprintf(`{"id":%q,"title":"first-updated","createdAt":10,"updatedAt":50,"entries":[{"id":%q,"kind":"message","role":"user","content":"one changed"}],"draft":""}`, c1, uuid.NewString())
+	doc1 := fmt.Sprintf(`{"version":1,"sessions":{%q:[%s]}}`, sid, updated1)
+	if err := saveAIChatConversationToDir(root, sid, c1, doc1); err != nil {
+		t.Fatalf("save conversation 1: %v", err)
+	}
+	if got, err := loadAIChatConversationFromDir(root, sid, c1); err != nil || got != doc1 {
+		t.Fatalf("reload conversation 1 = %q, %v; want %q", got, err, doc1)
+	}
+	if got, err := loadAIChatConversationFromDir(root, sid, c2); err != nil || got == "" {
+		t.Fatalf("conversation 2 missing after saving 1: %v", err)
+	}
+	c2After, _ := os.ReadFile(c2File)
+	if !bytes.Equal(c2Before, c2After) {
+		t.Fatal("saving conversation 1 rewrote conversation 2's file")
+	}
+	indexJSON, _ = loadAIChatSessionIndexFromDir(root, sid)
+	index = aiChatIndex{}
+	if err := json.Unmarshal([]byte(indexJSON), &index); err != nil || len(index.Conversations) != 2 {
+		t.Fatalf("index after save = %s, %v", indexJSON, err)
+	}
+	if index.Conversations[0].ID != c1 || index.Conversations[0].Title != "first-updated" || index.Conversations[0].UpdatedAt != 50 || index.Conversations[1].ID != c2 {
+		t.Fatalf("index after save = %+v", index.Conversations)
+	}
+	if err := saveAIChatConversationToDir(root, sid, c2, doc1); err == nil {
+		t.Fatal("saving conversation data under another id was accepted")
+	}
+
+	if err := deleteAIChatConversationFromDir(root, sid, c1); err != nil {
+		t.Fatalf("delete conversation 1: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, sid, c1+".json")); !os.IsNotExist(err) {
+		t.Fatalf("conversation 1 file still exists: %v", err)
+	}
+	if got, err := loadAIChatConversationFromDir(root, sid, c2); err != nil || got == "" {
+		t.Fatalf("conversation 2 missing after deleting 1: %v", err)
+	}
+	if err := deleteAIChatConversationFromDir(root, sid, c2); err != nil {
+		t.Fatalf("delete conversation 2: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, sid)); !os.IsNotExist(err) {
+		t.Fatalf("empty session folder still exists: %v", err)
+	}
+	if indexJSON, err := loadAIChatSessionIndexFromDir(root, sid); err != nil || indexJSON != "" {
+		t.Fatalf("index after clearing = %q, %v; want empty", indexJSON, err)
 	}
 }

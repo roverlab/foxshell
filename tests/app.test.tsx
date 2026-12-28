@@ -1569,6 +1569,45 @@ test("AI conversation history and drafts survive restarts while each launch star
   expect(headers[1]).toBe(headers[0]);
 });
 
+test("AI unloads an inactive session's history and discards an unowned new conversation", async () => {
+  const firstName = "ai-unload-one";
+  const secondName = "ai-unload-two";
+  const app = await openWide();
+  await configureMockAI(app, "mock-tool");
+  await startMockSession(app, firstName);
+  await sendAIMessage(app, "keep across unload");
+  await waitForText(app, "Mock 回复：keep across unload");
+  await waitIdle(app);
+
+  // A fresh unsent conversation lives only in its tab. Starting another new
+  // conversation replaces it, and typing a draft there must not leak into the
+  // blank composer shown after the tab closes.
+  await app.press("id:ai-session-btn");
+  await app.waitFor("id:ai-session-menu");
+  await app.press("id:ai-session-new");
+  await app.waitFor("id:ai-session-menu", { state: "gone" });
+  await app.waitFor("id:ai-empty");
+  await app.type("id:ai-input", "draft owned by the closed tab");
+  expect(app.value("id:ai-input")).toBe("draft owned by the closed tab");
+  await app.press(`id:tab-close-${firstName}`);
+  await app.waitFor(`id:tab-${firstName}`, { state: "gone" });
+  await app.waitFor("id:ai-empty");
+  expect(app.value("id:ai-input")).toBe("");
+
+  // Selecting another session leaves the first one with no tab and no
+  // selected-session view, so its parsed history is dropped. Selecting it
+  // again reloads the saved conversation from disk.
+  await startMockSession(app, secondName);
+  await app.press(`id:session-${firstName}`);
+  await app.waitFor("id:ai-session-btn");
+  await app.press("id:ai-session-btn");
+  await app.waitFor("id:ai-session-menu");
+  expect(hasText(app, "1 个对话")).toBe(true);
+  await app.press("id:ai-session-item-1");
+  await app.waitFor("id:ai-session-menu", { state: "gone" });
+  await waitForText(app, "Mock 回复：keep across unload");
+});
+
 test("AI history sorts by last conversation time and loads more in pages within a bounded height", async () => {
   const name = "ai-history-paging";
   const app = await openWide();

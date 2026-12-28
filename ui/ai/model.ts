@@ -2,10 +2,12 @@
 // helpers shared by the controller and the AI views. No UI or backend bindings
 // live here beyond reading the local AI configuration through "xshell".
 import {
+  deleteAIChatConversation,
   loadAIConfig,
-  loadAIChats,
+  loadAIChatConversation,
+  loadAIChatIndex,
   newUUID,
-  saveAIChats,
+  saveAIChatConversation,
 } from "xshell";
 
 // ---- Provider / config types ----------------------------------------------
@@ -147,6 +149,16 @@ export interface AIConversation {
   execId: string;
   /** Terminal tab whose shell executes commands for the active turn. */
   execTabId: string;
+  /** Entry count from the session index while only metadata is in memory. */
+  storedEntryCount?: number;
+}
+
+export interface ConversationMeta {
+  id: string;
+  title: string;
+  createdAt: number;
+  updatedAt: number;
+  entryCount: number;
 }
 
 export interface AIState extends AIConversation {
@@ -564,11 +576,46 @@ export function restoreStore(raw: string): Record<string, StoredConversation[]> 
   return out;
 }
 
-export function loadStoredChats(): { sessions: Record<string, StoredConversation[]>; error: string } {
+/** Load only the metadata index of one saved session; no conversation is decrypted. */
+export function loadStoredChatIndex(sid: string): { entries: ConversationMeta[]; error: string } {
   try {
-    return { sessions: restoreStore(loadAIChats()), error: "" };
+    const raw = loadAIChatIndex(sid) as unknown as string;
+    if (!raw || raw.trim() === "") return { entries: [], error: "" };
+    const parsed = JSON.parse(raw) as { conversations?: unknown };
+    const list = Array.isArray(parsed?.conversations) ? parsed.conversations : [];
+    const entries: ConversationMeta[] = [];
+    const seen: Record<string, boolean> = {};
+    for (const item of list) {
+      const e = (item ?? {}) as Record<string, unknown>;
+      const id = String(e.id ?? "").trim();
+      if (!id || seen[id]) continue;
+      seen[id] = true;
+      entries.push({
+        id,
+        title: String(e.title ?? "").trim() || CONVERSATION_DEFAULT_TITLE,
+        createdAt: num(e.createdAt, 0),
+        updatedAt: num(e.updatedAt, 0),
+        entryCount: Math.max(0, Math.floor(num(e.entryCount, 0))),
+      });
+    }
+    return { entries, error: "" };
   } catch (e) {
-    return { sessions: {}, error: `读取本地 AI 对话失败：${errText(e)}` };
+    return { entries: [], error: `读取本地 AI 对话索引失败：${errText(e)}` };
+  }
+}
+
+/** Decrypt and parse one conversation on demand. */
+export function loadStoredConversation(
+  sid: string,
+  cid: string,
+): { conversation: StoredConversation | null; error: string } {
+  try {
+    const raw = loadAIChatConversation(sid, cid) as unknown as string;
+    if (!raw || raw.trim() === "") return { conversation: null, error: "" };
+    const list = restoreStore(raw)[sid] ?? [];
+    return { conversation: list.find((c) => c.id === cid) ?? list[0] ?? null, error: "" };
+  } catch (e) {
+    return { conversation: null, error: `读取本地 AI 对话失败：${errText(e)}` };
   }
 }
 
@@ -604,7 +651,12 @@ export function persistableConversations(list: AIConversation[]): AIConversation
   return list.filter((c) => c.entries.length > 0);
 }
 
-export function persistChats(sessions: Record<string, StoredConversation[]>): void {
-  const doc: StoredChats = { version: 1, sessions };
-  saveAIChats(JSON.stringify(doc));
+/** Persist one changed conversation without touching other files. */
+export function persistConversation(sid: string, cid: string, conversation: StoredConversation): void {
+  const doc: StoredChats = { version: 1, sessions: { [sid]: [conversation] } };
+  saveAIChatConversation(sid, cid, JSON.stringify(doc));
+}
+
+export function removeStoredConversation(sid: string, cid: string): void {
+  deleteAIChatConversation(sid, cid);
 }

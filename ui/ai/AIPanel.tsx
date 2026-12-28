@@ -34,7 +34,7 @@ function relativeTime(ts: number): string {
 
 function conversationMeta(c: AIConversation): string {
   const when = relativeTime(c.updatedAt);
-  const count = c.entries.length;
+  const count = c.entries.length > 0 ? c.entries.length : c.storedEntryCount ?? 0;
   return count > 0 ? `${count} 条消息 · ${when}` : `暂无消息 · ${when}`;
 }
 

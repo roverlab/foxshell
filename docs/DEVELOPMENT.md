@@ -93,6 +93,8 @@ go tool nsgo build   # 构建
 go build -o foxshell.exe .   # 直接构建 Windows 可执行文件
 ```
 
+- **AI 对话按会话、按单条对话懒加载与空闲卸载**：`ui/ai/controller.ts` 启动时不调用 `loadAIChats`；首次查看某个已保存会话时只用 `loadAIChatIndex(sid)` 读取其明文元数据索引（id/标题/时间/条数），不解密任何对话。只有真正打开某条历史对话时才用 `loadAIChatConversation(sid, cid)` 解密并解析这一条；切换到新建对话或其他对话、关闭标签/切走视图后，未被任何视图引用且不在运行的已解析对话立即从内存中移除，跨会话切换时同样释放该会话的索引与缓存。保存用 `saveAIChatConversation(sid, cid, data)` 只写改动的对话文件并更新索引条目，删除用 `deleteAIChatConversation(sid, cid)` 只删对应文件和条目，其他对话不被读取或改写；每次卸载后通过 `releaseMemory`（`backend/memory.go`）合并调度一次 `debug.FreeOSMemory` 归还空闲页。未发送的新建对话只存在于所属视图的 `pendingSig`，关闭标签或切换视图即丢弃，不写盘也不进入历史缓存。`loadAIChats` / `saveAIChats` / `loadAIChatSession` / `saveAIChatSession` 仍保留供全量读写、测试和诊断使用。
+
 ### 版本号与发布
 
 - `backend/VERSION` 是应用版本的唯一来源：文件内只写一行不带 `v` 前缀的版本号（例如 `0.1.1`），由 `backend/version.go` 通过 `//go:embed` 嵌入二进制。关于页、`foxshell-sync.json` 的 `appVersion` 与同步载荷都读取这份资源；版本资源格式非法时后端会在启动时直接报错。

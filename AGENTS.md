@@ -39,3 +39,4 @@
 - 所有 TSX 测试集中在 `tests/app.test.tsx`；`backend/testmock.go` 与 `backend/pty_shell.go` 只在测试二进制中启动 Mock OpenAI/SSH/SFTP/WebDAV/S3 服务，生产运行不监听测试端口。S3 的 Mock 会校验真实 SigV4 签名，供 UI 测试覆盖上传、列表、删除和下载。
 - 修改前先阅读相关文件；界面文案使用中文，图标优先使用已注册的 Lucide 图标（`main.go` 注册）。
 - 详细功能、目录说明、测试清单和补充约定见 `docs/DEVELOPMENT.md`（由原技术版 README 迁移，含「测试约定（重要）」）；根目录 `README.md` 是面向 GitHub 用户的非技术产品介绍与使用指南。
+- AI 对话历史按会话、按单条对话懒加载并在空闲时卸载：启动时不得调用全量 `loadAIChats`；控制器首次查看某会话时只用 `loadAIChatIndex(sid)` 读元数据索引，不读对话内容；打开某条历史对话时才用 `loadAIChatConversation(sid, cid)` 解密该条。切换到新建对话/其他对话、关闭标签或切走视图后，无视图引用且不在运行的已解析对话必须从 `chatsSig` 移除并调用 `releaseMemory` 归还空闲页；跨会话切换时释放该会话的 `metasSig`/`chatsSig` 与加载标记。保存用 `saveAIChatConversation(sid, cid, data)` 只写改动的对话与索引条目，删除用 `deleteAIChatConversation(sid, cid)` 只删对应项，其他对话不读不写；未发送的新建对话只在其所属视图存活，关闭标签/切换视图即丢弃。全量 `loadAIChats` / `saveAIChats` 等仅用于测试、导出与兼容诊断。

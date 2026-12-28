@@ -14,6 +14,7 @@ import {
   aiPause,
   aiStopCommand,
   newUUID,
+  releaseMemory,
   saveAIConfig,
 } from "xshell";
 import { toast } from "../toast";
@@ -22,15 +23,16 @@ import {
   CONVERSATION_DEFAULT_TITLE,
   emptyEnv,
   errText,
-  loadStoredChats,
+  loadStoredChatIndex,
+  loadStoredConversation,
   makeConversationTitle,
   normalizeBlacklistEntries,
   normalizeChatSelection,
   normalizeEnv,
   normalizeProvider,
-  persistableConversations,
-  persistChats,
+  persistConversation,
   readStoredAIConfig,
+  removeStoredConversation,
   resolveChatSelection,
   serializeConversation,
   type AIChatMessageData,
@@ -38,6 +40,7 @@ import {
   type AIConfirmRequest,
   type AIController,
   type AIConversation,
+  type ConversationMeta,
   type AIEntry,
   type AIMessageEntry,
   type AIProviderData,
@@ -99,22 +102,30 @@ function restoredConversation(
 
 export function createAIController(ctx: AIContext): AIController {
   const stored = readStoredAIConfig();
-  const loadedChats = loadStoredChats();
   const launchSelection = { providerId: stored.cfg.chatProvider, model: stored.cfg.chatModel };
   const configSig = signal<AIConfigData>(stored.cfg);
-  const configErrorSig = signal(stored.error || loadedChats.error);
+  const configErrorSig = signal(stored.error);
   const panelOpenSig = signal(true);
   const configOpenSig = signal(false);
   const fullAccessSig = signal(false);
   const confirmSig = signal<AIConfirmRequest | null>(null);
   const chatsSig = signal<Record<string, AIConversation[]>>({});
+  // Lightweight per-session history metadata. Conversation content stays on
+  // disk until a tab shows that conversation.
+  const metasSig = signal<Record<string, ConversationMeta[]>>({});
   // One unsent composer conversation per view. It lives only in memory: it is
   // not shared, not listed in history and never written until it has a record.
   const pendingSig = signal<Record<string, AIConversation>>({});
   const viewsSig = signal<Record<string, ViewState>>({});
   const envsSig = signal<Record<string, AIShellEnvData>>({});
 
-  let rawStore: Record<string, StoredConversation[]> = loadedChats.sessions;
+  // Chat histories load per saved session the first time that session is
+  // viewed, and only as metadata: no conversation content is decrypted until
+  // its tab activates it. Nothing here touches disk at controller creation.
+  const loadedSessions = new Set<string>();
+  // Conversations whose content changed and still need to be written back.
+  const dirtyConversations = new Set<string>();
+  let storeError = "";
   let lastPersistError = "";
   // Conversation id -> tab view that initiated its running turn. Used to keep
   // a still-running conversation private to that tab and to cancel only its
@@ -126,17 +137,100 @@ export function createAIController(ctx: AIContext): AIController {
 
   // ---- Conversation storage ------------------------------------------------
 
-  const ensureSessionChats = (sid: string): AIConversation[] => {
-    if (!sid) return [];
+  const memoryKey = (sid: string, cid: string): string => `${sid}:${cid}`;
+
+  const requestMemoryRelease = (): void => {
+    try {
+      releaseMemory();
+    } catch {
+      // Best effort: the runtime scavenger still returns freed pages later.
+    }
+  };
+
+  const rememberMeta = (sid: string, c: AIConversation): void => {
+    const current = metasSig()[sid] ?? [];
+    const entry: ConversationMeta = {
+      id: c.id,
+      title: c.title || CONVERSATION_DEFAULT_TITLE,
+      createdAt: c.createdAt,
+      updatedAt: c.updatedAt,
+      entryCount: c.entries.length,
+    };
+    const idx = current.findIndex((m) => m.id === c.id);
+    if (idx >= 0) {
+      const old = current[idx];
+      if (
+        old.title === entry.title &&
+        old.createdAt === entry.createdAt &&
+        old.updatedAt === entry.updatedAt &&
+        old.entryCount === entry.entryCount
+      ) {
+        return;
+      }
+      const next = current.slice();
+      next[idx] = entry;
+      metasSig.set({ ...metasSig(), [sid]: next });
+      return;
+    }
+    metasSig.set({ ...metasSig(), [sid]: [entry, ...current] });
+  };
+
+  const placeholderConversation = (meta: ConversationMeta): AIConversation => {
+    const c = blankConversation(meta.id, "", meta.updatedAt, "", "");
+    c.title = meta.title;
+    c.createdAt = meta.createdAt;
+    c.updatedAt = meta.updatedAt;
+    c.storedEntryCount = meta.entryCount;
+    return c;
+  };
+
+  // Metadata placeholders merged with the conversations whose content is
+  // currently resident. Used by the history list and delete/switch checks.
+  const historyConversations = (sid: string): AIConversation[] => {
+    const metas = metasSig()[sid] ?? [];
+    const resident = chatsSig()[sid] ?? [];
+    const byId = new Map<string, AIConversation>();
+    for (const c of resident) byId.set(c.id, c);
+    const seen = new Set<string>();
+    const out: AIConversation[] = [];
+    for (const meta of metas) {
+      seen.add(meta.id);
+      out.push(byId.get(meta.id) ?? placeholderConversation(meta));
+    }
+    for (const c of resident) {
+      if (!seen.has(c.id)) out.push(c);
+    }
+    return out;
+  };
+
+  const ensureSessionChats = (sid: string): void => {
+    if (!sid || loadedSessions.has(sid)) return;
+    loadedSessions.add(sid);
+    const loaded = loadStoredChatIndex(sid);
+    if (loaded.error) {
+      storeError = loaded.error;
+      if (!configErrorSig()) configErrorSig.set(loaded.error);
+    }
+    metasSig.set({ ...metasSig(), [sid]: loaded.entries });
+  };
+
+  const ensureConversationLoaded = (sid: string, cid: string): AIConversation | null => {
+    const resident = (chatsSig()[sid] ?? []).find((c) => c.id === cid);
+    if (resident) return resident;
+    const loaded = loadStoredConversation(sid, cid);
+    if (loaded.error) {
+      storeError = loaded.error;
+      configErrorSig.set(loaded.error);
+      return null;
+    }
+    if (!loaded.conversation) return null;
+    const full = restoredConversation(loaded.conversation, launchSelection);
+    if (full.entries.length === 0) return null;
     const all = chatsSig();
-    const existing = all[sid];
-    if (existing) return existing;
-    const saved = (rawStore[sid] ?? [])
-      .map((c) => restoredConversation(c, launchSelection))
-      .filter((c) => c.entries.length > 0)
-      .sort((a, b) => b.updatedAt - a.updatedAt);
-    chatsSig.set({ ...all, [sid]: saved });
-    return saved;
+    const list = all[sid] ?? [];
+    chatsSig.set({ ...all, [sid]: [...list.filter((c) => c.id !== cid), full] });
+    rememberMeta(sid, full);
+    return full;
   };
 
   // Each tab view gets its own unsent blank composer in memory. Saved
@@ -160,25 +254,34 @@ export function createAIController(ctx: AIContext): AIController {
   };
 
   const persistNow = () => {
-    const next: Record<string, StoredConversation[]> = { ...rawStore };
+    if (dirtyConversations.size === 0) return;
     const chats = chatsSig();
-    for (const sid of Object.keys(chats)) {
-      const list = persistableConversations(chats[sid]).map(serializeConversation);
-      if (list.length > 0) next[sid] = list;
-      else delete next[sid];
-    }
-    // Nothing has been created yet: do not touch the chats directory.
-    if (Object.keys(next).length === 0 && Object.keys(rawStore).length === 0) return;
-    rawStore = next;
-    try {
-      persistChats(next);
-      lastPersistError = "";
-    } catch (e) {
-      const msg = errText(e);
-      if (msg !== lastPersistError) {
-        lastPersistError = msg;
-        toast.show(`保存 AI 对话失败：${msg}`, "error");
+    const completed: string[] = [];
+    let failure = "";
+    for (const key of Array.from(dirtyConversations)) {
+      const sep = key.indexOf(":");
+      const sid = key.slice(0, sep);
+      const cid = key.slice(sep + 1);
+      const conversation = (chats[sid] ?? []).find((c) => c.id === cid);
+      if (!conversation || conversation.entries.length === 0) {
+        completed.push(key);
+        continue;
       }
+      try {
+        persistConversation(sid, cid, serializeConversation(conversation));
+        rememberMeta(sid, conversation);
+        completed.push(key);
+      } catch (e) {
+        failure = errText(e);
+        break;
+      }
+    }
+    for (const key of completed) dirtyConversations.delete(key);
+    if (failure === "") {
+      lastPersistError = "";
+    } else if (failure !== lastPersistError) {
+      lastPersistError = failure;
+      toast.show(`保存 AI 对话失败：${failure}`, "error");
     }
   };
 
@@ -212,6 +315,7 @@ export function createAIController(ctx: AIContext): AIController {
       pendingSig.set(rest);
       const list = chatsSig()[sid] ?? [];
       chatsSig.set({ ...chatsSig(), [sid]: [updated, ...list.filter((c) => c.id !== cid)] });
+      dirtyConversations.add(memoryKey(sid, cid));
       if (save) persistNow();
       return updated;
     }
@@ -225,6 +329,7 @@ export function createAIController(ctx: AIContext): AIController {
     const conversations = list.slice();
     conversations[idx] = updated;
     chatsSig.set({ ...all, [sid]: conversations });
+    dirtyConversations.add(memoryKey(sid, cid));
     if (save) persistNow();
     return updated;
   };
@@ -258,12 +363,12 @@ export function createAIController(ctx: AIContext): AIController {
   // History shared by all tabs of a saved session, minus conversations that
   // are currently active in another tab or still running there. Only
   // conversations with records exist here; blank composers stay in memory.
-  const visibleConversations = (viewId: string, sid: string, list?: AIConversation[]): AIConversation[] => {
-    const conversations = list ?? chatsSig()[sid] ?? [];
+  const visibleConversations = (viewId: string, sid: string): AIConversation[] => {
+    const conversations = historyConversations(sid);
     const views = viewsSig();
     const out: AIConversation[] = [];
     for (const c of conversations) {
-      if (c.entries.length === 0) continue;
+      if (c.entries.length === 0 && (c.storedEntryCount ?? 0) === 0) continue;
       let activeElsewhere = false;
       for (const otherId of Object.keys(views)) {
         if (otherId === viewId) continue;
@@ -278,6 +383,33 @@ export function createAIController(ctx: AIContext): AIController {
       out.push(c);
     }
     return out;
+  };
+
+  // Drop parsed conversation content that no view shows and that is not
+  // running. Metadata stays so the history list can still show every entry.
+  const unloadDormantConversations = (sid: string): void => {
+    persistNow();
+    const all = chatsSig();
+    const list = all[sid];
+    if (!list || list.length === 0) return;
+    const views = viewsSig();
+    const pending = pendingSig();
+    const keep = new Set<string>();
+    for (const viewId of Object.keys(views)) {
+      const view = views[viewId];
+      if (view.sessionId === sid) keep.add(view.activeId);
+      const p = pending[viewId];
+      if (p && p.id) keep.add(p.id);
+    }
+    const remaining = list.filter(
+      (c) => keep.has(c.id) || c.busy || dirtyConversations.has(memoryKey(sid, c.id)),
+    );
+    if (remaining.length === list.length) return;
+    const next = { ...all };
+    if (remaining.length > 0) next[sid] = remaining;
+    else delete next[sid];
+    chatsSig.set(next);
+    requestMemoryRelease();
   };
 
   // ---- Environment ---------------------------------------------------------
@@ -358,7 +490,7 @@ export function createAIController(ctx: AIContext): AIController {
   const reloadConfig = () => {
     const next = readStoredAIConfig();
     configSig.set(next.cfg);
-    configErrorSig.set(next.error || loadedChats.error);
+    configErrorSig.set(next.error || storeError);
   };
 
   // ---- Confirmation queue --------------------------------------------------
@@ -418,6 +550,7 @@ export function createAIController(ctx: AIContext): AIController {
     const fresh = blankConversation(id, aiNewAgentSession(), Date.now(), cur.chatProvider, cur.chatModel);
     pendingSig.set({ ...pendingSig(), [viewId]: fresh });
     viewsSig.set({ ...viewsSig(), [viewId]: { sessionId: sid, activeId: fresh.id } });
+    unloadDormantConversations(sid);
     toast.show("已新建对话");
   };
 
@@ -431,7 +564,15 @@ export function createAIController(ctx: AIContext): AIController {
     // A conversation active in another tab (or still running there) is not
     // offered as shared history and cannot be taken over.
     if (!visibleConversations(viewId, sid).some((c) => c.id === id)) return;
+    if (!ensureConversationLoaded(sid, id)) return;
+    const pending = pendingSig();
+    if (pending[viewId]) {
+      const rest = { ...pending };
+      delete rest[viewId];
+      pendingSig.set(rest);
+    }
     viewsSig.set({ ...viewsSig(), [viewId]: { ...view, activeId: id } });
+    unloadDormantConversations(sid);
   };
 
   const stopConversationRuntime = (c: AIConversation) => {
@@ -445,8 +586,8 @@ export function createAIController(ctx: AIContext): AIController {
     if (!sid || !viewId) return;
     ensureView(viewId, sid);
     const view = viewsSig()[viewId];
-    const list = chatsSig()[sid] ?? [];
-    const visible = visibleConversations(viewId, sid, list);
+    const list = historyConversations(sid);
+    const visible = visibleConversations(viewId, sid);
     if (!view || !visible.some((c) => c.id === id)) return;
     if (visible.length <= 1) {
       toast.show("至少保留一个对话", "info");
@@ -458,15 +599,32 @@ export function createAIController(ctx: AIContext): AIController {
     cancelConfirms((req) => req.sessionId === sid && req.conversationId === id);
     stopConversationRuntime(target);
     turnOrigins.delete(id);
-    const conversations = list.filter((c) => c.id !== id);
+    try {
+      removeStoredConversation(sid, id);
+    } catch (e) {
+      toast.show(`删除 AI 对话失败：${errText(e)}`, "error");
+      return;
+    }
+    dirtyConversations.delete(memoryKey(sid, id));
+    const nextMetas = (metasSig()[sid] ?? []).filter((m) => m.id !== id);
+    const allMetas = { ...metasSig() };
+    if (nextMetas.length > 0) allMetas[sid] = nextMetas;
+    else delete allMetas[sid];
+    metasSig.set(allMetas);
+    const all = chatsSig();
+    const conversations = (all[sid] ?? []).filter((c) => c.id !== id);
+    const nextChats = { ...all };
+    if (conversations.length > 0) nextChats[sid] = conversations;
+    else delete nextChats[sid];
+    chatsSig.set(nextChats);
     const remainingVisible = visible.filter((c) => c.id !== id);
-    const activeId =
-      view.activeId === id
-        ? remainingVisible[Math.min(Math.max(visibleIndex, 0), remainingVisible.length - 1)].id
-        : view.activeId;
-    chatsSig.set({ ...chatsSig(), [sid]: conversations });
+    let activeId = view.activeId;
+    if (view.activeId === id) {
+      activeId = remainingVisible[Math.min(Math.max(visibleIndex, 0), remainingVisible.length - 1)].id;
+      ensureConversationLoaded(sid, activeId);
+    }
     viewsSig.set({ ...viewsSig(), [viewId]: { ...view, activeId } });
-    persistNow();
+    unloadDormantConversations(sid);
     toast.show("已删除对话");
   };
 
@@ -1074,6 +1232,7 @@ export function createAIController(ctx: AIContext): AIController {
       if (c.streamId) aiCancelChat(c.streamId);
       if (c.execId) aiStopCommand(c.execId);
       changed = true;
+      dirtyConversations.add(memoryKey(sid, c.id));
       return {
         ...c,
         busy: false,
@@ -1098,6 +1257,41 @@ export function createAIController(ctx: AIContext): AIController {
       chatsSig.set({ ...all, [sid]: conversations });
       persistNow();
     }
+    unloadDormantConversations(sid);
+    unloadSessionIfIdle(sid);
+  };
+
+  // Once no tab and no selected-session browse view refer to a session, its
+  // parsed conversations are dropped; viewing it again reloads from disk.
+  const unloadSessionIfIdle = (sid: string): void => {
+    if (!sid || ctx.sessionId() === sid) return;
+    const views = viewsSig();
+    for (const key of Object.keys(views)) {
+      if (views[key].sessionId === sid) return;
+    }
+    persistNow();
+    for (const key of dirtyConversations) {
+      if (key.startsWith(sid + ":")) return;
+    }
+    const all = chatsSig();
+    const metas = metasSig();
+    let released = false;
+    if (sid in all) {
+      const list = all[sid] ?? [];
+      for (const c of list) turnOrigins.delete(c.id);
+      const next = { ...all };
+      delete next[sid];
+      chatsSig.set(next);
+      released = true;
+    }
+    if (sid in metas) {
+      const nextMetas = { ...metas };
+      delete nextMetas[sid];
+      metasSig.set(nextMetas);
+      released = true;
+    }
+    loadedSessions.delete(sid);
+    if (released) requestMemoryRelease();
   };
 
   // A virtual "browse:<session>" scope only exists while no tab of that saved
@@ -1123,7 +1317,16 @@ export function createAIController(ctx: AIContext): AIController {
   effect(() => {
     const sid = ctx.sessionId();
     const viewId = ctx.viewId();
-    if (!sid || !viewId) return;
+    if (!sid || !viewId) {
+      untracked(() => {
+        if (currentViewId !== "") {
+          const stale = currentViewId;
+          currentViewId = "";
+          dropTab(stale);
+        }
+      });
+      return;
+    }
     untracked(() => activateView());
   });
 
