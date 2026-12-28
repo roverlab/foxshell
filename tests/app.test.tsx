@@ -5,6 +5,14 @@ import { expect, open, test } from "nsgo/test";
 import { loadAIConfig, loadAIChats, saveAIChats, saveAIConfig, testAIChatModels, testAIOpenCodeSessions, testSftpLocalDir, testWebDAVURL, testS3Endpoint, saveKeys, saveSessions, loadSessions, saveSyncConfig, loadSyncConfig, appVersion } from "xshell";
 import { transferRoute } from "../ui/sftp/transfer";
 import {
+  COMMAND_OUTPUT_EXPANDED_LINES,
+  COMMAND_OUTPUT_PREVIEW_CHARS,
+  COMMAND_OUTPUT_PREVIEW_LINES,
+  commandOutputExpanded,
+  commandOutputPreview,
+} from "../ui/ai/commandOutput";
+import { parseLayoutPrefs } from "../ui/theme";
+import {
   LIGHT_DEFAULT_ID,
   TERMINAL_APPEARANCE_KEY,
   XSHELL_XTERM2_ID,
@@ -579,6 +587,8 @@ async function waitIdle(app: TestApp) {
 async function configureMockAI(app: TestApp, model: string) {
   await app.press("id:open-settings");
   await app.waitFor("id:ai-config-dialog");
+  // Let the settings shell settle before pressing a navigation tab.
+  await app.wait(320);
   await app.press("id:ai-tab-providers");
   await app.waitFor("id:ai-provider");
   await app.clear("id:ai-provider");
@@ -976,6 +986,100 @@ test("AI streams, runs multi-step commands and follows the active shell tab", as
   await app.press("id:tab-ai-multi-a");
   await waitForText(app, "多步任务完成");
   expect(hasText(app, "cd /tmp")).toBe(true);
+});
+
+test("AI command output renders bounded inline excerpts and expands without a nested scroller", async () => {
+  const app = await openWide();
+  await configureMockAI(app, "mock-tool");
+  await startMockSession(app, "ai-output-inline");
+
+  await sendAIMessage(app, "帮我快速检查一下服务器的健康状况，重点关注磁盘、内存和 nginx。");
+  await waitForText(app, "暂时没有发现需要处理的异常");
+  await waitIdle(app);
+  expect(app.shows("id:ai-cmd-body-*")).toBe(false);
+
+  // Open the nginx command card. Its long output starts as a short excerpt so
+  // the reply below keeps its own selectable area.
+  await app.press("id:ai-cmd-toggle >> nth=2");
+  await app.waitUntil(() => hasText(app, "● nginx.service"));
+  expect(hasText(app, "● nginx.service")).toBe(true);
+  expect(hasText(app, "Loaded: loaded")).toBe(true);
+  expect(hasText(app, "Main PID: 842")).toBe(false);
+  expect(app.shows("label:展开输出（12 行）")).toBe(true);
+  expect(hasText(app, "展开输出（12 行）")).toBe(true);
+
+  // Native desktop backends drag-select with the mouse. Dragging on the reply
+  // below the expanded card must select that reply, never the command output
+  // above it. Headless runs have no native text selection, so they skip this
+  // assertion (the chip only appears where the platform supports it).
+  await app.drag("text:/检查完成/", { x: 100, y: 0 });
+  await app.wait(300);
+  if (app.shows("id:ai-selection-copy")) {
+    await app.press("label:复制选中内容");
+    await app.wait(80);
+    const selected = app.clipboard() ?? "";
+    expect(selected).toContain("运行正常");
+    expect(selected).not.toContain("nginx");
+  }
+
+  // Expanding shows the rest inline; the reply stays in the transcript.
+  await app.press("label:展开输出（12 行）");
+  await app.waitUntil(() => hasText(app, "worker process"));
+  expect(hasText(app, "Main PID: 842")).toBe(true);
+  expect(hasText(app, "CPU: 12ms")).toBe(true);
+  expect(hasText(app, "暂时没有发现需要处理的异常")).toBe(true);
+  expect(app.shows("label:收起输出")).toBe(true);
+
+  // Copying always copies the complete output, not just the visible excerpt.
+  await app.press("label:复制完整命令输出");
+  await app.wait(30);
+  const copied = app.clipboard() ?? "";
+  expect(copied).toContain("CPU: 12ms");
+  expect(copied).toContain("nginx: worker process");
+  await app.waitFor("id:toast");
+  expect(hasText(app, "已复制命令输出")).toBe(true);
+
+  // Collapsing the excerpt again keeps the compact card.
+  await app.press("label:收起输出");
+  await app.waitUntil(() => !hasText(app, "Main PID: 842"));
+  expect(hasText(app, "展开输出（12 行）")).toBe(true);
+});
+
+test("command output excerpts are bounded by lines and characters without losing content", () => {
+  const lines = Array.from({ length: 20 }, (_, i) => `line ${i + 1}`);
+  const preview = commandOutputPreview(lines.join("\r\n") + "\r\n\r\n");
+  expect(preview.totalLines).toBe(20);
+  expect(preview.shownLines).toBe(COMMAND_OUTPUT_PREVIEW_LINES);
+  expect(preview.omittedLines).toBe(20 - COMMAND_OUTPUT_PREVIEW_LINES);
+  expect(preview.truncated).toBe(true);
+  expect(preview.text).toBe(lines.slice(0, COMMAND_OUTPUT_PREVIEW_LINES).join("\n"));
+  expect(preview.text).not.toContain("line 8");
+
+  // Short outputs are shown whole, including a single line near the limit.
+  const short = commandOutputPreview("alpha\nbeta\n");
+  expect(short.text).toBe("alpha\nbeta");
+  expect(short.truncated).toBe(false);
+  expect(short.omittedLines).toBe(0);
+  expect(commandOutputPreview("")).toMatchObject({ text: "", totalLines: 0, truncated: false });
+
+  // A single huge line is cut on characters without splitting a surrogate pair.
+  const huge = "a".repeat(COMMAND_OUTPUT_PREVIEW_CHARS - 1) + "😀tail";
+  const clipped = commandOutputPreview(huge);
+  expect(clipped.truncated).toBe(true);
+  expect(clipped.shownLines).toBe(1);
+  expect(clipped.omittedLines).toBe(0);
+  expect(clipped.text.length).toBeLessThanOrEqual(COMMAND_OUTPUT_PREVIEW_CHARS);
+  expect(clipped.text.endsWith("a")).toBe(true);
+
+  // The expanded inline excerpt is larger but still bounded; the full output
+  // remains available for copying.
+  const many = Array.from({ length: COMMAND_OUTPUT_EXPANDED_LINES + 25 }, (_, i) => `row ${i + 1}`);
+  const expanded = commandOutputExpanded(many.join("\n"));
+  expect(expanded.shownLines).toBe(COMMAND_OUTPUT_EXPANDED_LINES);
+  expect(expanded.omittedLines).toBe(25);
+  expect(expanded.truncated).toBe(true);
+  expect(expanded.text).not.toContain(`row ${COMMAND_OUTPUT_EXPANDED_LINES + 1}`);
+  expect(commandOutputExpanded("one\ntwo").text).toBe("one\ntwo");
 });
 
 test("AI streams partial responses before the answer completes", async () => {
@@ -2626,6 +2730,75 @@ test("sidebar and AI panel resizers drag and persist widths", async () => {
   await app.drag("id:ai-resizer", { x: 50, y: 0 });
   await app.wait(50);
   expect(read().aiWidth).toBe(ai0);
+});
+
+test("abnormal saved layouts reset every layout value to defaults", async () => {
+  const defaults = { sidebarWidth: 236, aiWidth: 372, sidebarOpen: true, collapsedGroups: {} };
+  const readLayout = (target: TestApp) => JSON.parse(target.storage()["foxshell.layout"] ?? "{}");
+  const invalid = [
+    "{not json",
+    "null",
+    "[]",
+    JSON.stringify({ sidebarWidth: 236 }),
+    JSON.stringify({ sidebarWidth: 9999, aiWidth: 372, sidebarOpen: false, collapsedGroups: { 测试: true } }),
+    JSON.stringify({ sidebarWidth: 236, aiWidth: 372.5, sidebarOpen: "yes", collapsedGroups: { 测试: true } }),
+    JSON.stringify({ sidebarWidth: 236, aiWidth: 372, sidebarOpen: false, collapsedGroups: { "": true } }),
+    JSON.stringify({ sidebarWidth: 236, aiWidth: 372, sidebarOpen: false, collapsedGroups: { 测试: "yes" } }),
+  ];
+  for (const raw of invalid) {
+    // A bad field must not be clamped or merged: even the valid sidebar/AI
+    // widths and open state in the same snapshot reset together.
+    const app = await open("../ui/App.tsx", { width: 1600, height: 900, storage: { "foxshell.layout": raw } });
+    await app.waitFor("id:titlebar");
+    await app.waitUntil(() => JSON.stringify(readLayout(app)) === JSON.stringify(defaults));
+    expect(readLayout(app)).toEqual(defaults);
+    expect(app.shows("id:sidebar")).toBe(true);
+  }
+
+  // Valid persisted layout values, including collapsed named groups and
+  // omitted optional fields, survive hydration unchanged.
+  const saved = { sidebarWidth: 237, aiWidth: 401, sidebarOpen: false, collapsedGroups: { 测试: true } };
+  const app = await open("../ui/App.tsx", {
+    width: 1600,
+    height: 900,
+    storage: { "foxshell.layout": JSON.stringify(saved) },
+  });
+  await app.waitFor("id:titlebar");
+  await app.waitUntil(() => readLayout(app).aiWidth === 401);
+  expect(readLayout(app)).toEqual(saved);
+});
+
+test("layout preference parsing rejects malformed snapshots as a whole", () => {
+  expect(parseLayoutPrefs(JSON.stringify({ sidebarWidth: 237, aiWidth: 401, sidebarOpen: false, collapsedGroups: { 测试: true } }))).toEqual({
+    sidebarWidth: 237,
+    aiWidth: 401,
+    sidebarOpen: false,
+    collapsedGroups: { 测试: true },
+  });
+  // Optional fields default; an explicit false means expanded and is dropped.
+  expect(parseLayoutPrefs(JSON.stringify({ sidebarWidth: 420, aiWidth: 300, collapsedGroups: { 测试: false } }))).toEqual({
+    sidebarWidth: 420,
+    aiWidth: 300,
+    sidebarOpen: true,
+    collapsedGroups: {},
+  });
+  for (const raw of [
+    "",
+    "{",
+    "null",
+    "[]",
+    "42",
+    JSON.stringify({ aiWidth: 372 }),
+    JSON.stringify({ sidebarWidth: 199, aiWidth: 372 }),
+    JSON.stringify({ sidebarWidth: 236, aiWidth: 581 }),
+    JSON.stringify({ sidebarWidth: "236", aiWidth: 372 }),
+    JSON.stringify({ sidebarWidth: 236, aiWidth: 372, sidebarOpen: 0 }),
+    JSON.stringify({ sidebarWidth: 236, aiWidth: 372, collapsedGroups: [] }),
+    JSON.stringify({ sidebarWidth: 236, aiWidth: 372, collapsedGroups: { "": true } }),
+    JSON.stringify({ sidebarWidth: 236, aiWidth: 372, collapsedGroups: { 测试: 1 } }),
+  ]) {
+    expect(parseLayoutPrefs(raw)).toBe(null);
+  }
 });
 
 test("left sidebar expanded state persists across restarts", async () => {

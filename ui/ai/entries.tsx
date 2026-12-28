@@ -1,6 +1,6 @@
 // AI conversation rendering: status pills, command cards, GFM Markdown
 // answers, user/assistant entries, the usage ring and suggestion rows.
-import { Canvas, Clipboard, computed, createAnimatedValue, effect, Scroll, signal, Text, View } from "nsgo";
+import { Canvas, Clipboard, computed, createAnimatedValue, effect, signal, Text, View } from "nsgo";
 import type { TextViewStyles } from "nsgo/base";
 import { TextView } from "nsgo/base";
 import { aiPause } from "xshell";
@@ -9,6 +9,7 @@ import { Icon, type IconName } from "../icons";
 import { Badge, IconTile, UiButton, UiIconButton } from "../ui";
 import { toast } from "../toast";
 import type { AICommandEntry, AIEntry, AIMessageEntry } from "./model";
+import { commandOutputExpanded, commandOutputPreview } from "./commandOutput";
 export function UsageRing(props: { pct: () => number; size?: number }) {
   const size = props.size ?? 12;
   const c = size / 2;
@@ -102,6 +103,11 @@ function AICommandView(props: { entry: () => AICommandEntry; onToggle: () => voi
   const e = () => props.entry();
   const hover = signal(false);
   const frame = signal(0);
+  const outputExpanded = signal(false);
+  effect(() => {
+    // Every reopening starts from the compact excerpt again.
+    if (!e().expanded) outputExpanded.set(false);
+  });
   effect(() => {
     if (e().status !== "running") return;
     let alive = true;
@@ -126,6 +132,15 @@ function AICommandView(props: { entry: () => AICommandEntry; onToggle: () => voi
     return frames[frame() % frames.length];
   };
   const isOpen = () => !!e().expanded;
+  const outputExcerpt = () => (outputExpanded() ? commandOutputExpanded(e().output ?? "") : commandOutputPreview(e().output ?? ""));
+  const copyOutput = () => {
+    const text = e().output ?? "";
+    if (text === "") return;
+    void Clipboard.writeText(text).then(
+      () => toast.show("已复制命令输出"),
+      () => toast.show("复制失败", "error"),
+    );
+  };
   const reasonText = () => {
     if (e().riskReasons.length > 0) return e().riskReasons.join("；");
     return e().status === "denied" ? "已拒绝执行该命令" : "该命令可能修改系统状态，需要确认后执行";
@@ -344,7 +359,6 @@ function AICommandView(props: { entry: () => AICommandEntry; onToggle: () => voi
           {e().output ? (
             <View
               style={{
-                maxHeight: 156,
                 backgroundColor: C.bgSunken,
                 borderWidth: 1,
                 borderColor: C.border,
@@ -355,20 +369,38 @@ function AICommandView(props: { entry: () => AICommandEntry; onToggle: () => voi
                 paddingBottom: 8,
               }}
             >
-              <Scroll style={{ maxHeight: 140, backgroundColor: "transparent" }}>
+              {/* 不要在这里再套一层可滚动的 Scroll：Windows 的文字选区命中测试使用
+                  Text 的完整排版框，不会按内层 Scroll 的视口裁剪，超出的输出排版框
+                  会盖住命令卡片下方的回复，拖选下面的文字时就会选中命令输出。
+                  输出只渲染实际显示的短片段，超出部分由下方按钮展开或复制。 */}
+              <Text
+                testID={`ai-cmd-output-${e().id}`}
+                style={{
+                  fontFamily: FONT_MONO,
+                  fontSize: 12,
+                  lineHeight: 19,
+                  letterSpacing: -0.1,
+                  color: C.textBody,
+                }}
+              >
+                {outputExcerpt().text + (outputExcerpt().truncated ? "…" : "")}
+              </Text>
+              {outputExpanded() && outputExcerpt().truncated ? (
                 <Text
-                  testID={`ai-cmd-output-${e().id}`}
+                  testID={`ai-cmd-output-note-${e().id}`}
                   style={{
-                    fontFamily: FONT_MONO,
-                    fontSize: 12,
-                    lineHeight: 19,
-                    letterSpacing: -0.1,
-                    color: C.textBody,
+                    marginTop: 4,
+                    fontFamily: FONT_UI,
+                    fontSize: 11,
+                    lineHeight: 16,
+                    color: C.textMuted,
                   }}
                 >
-                  {e().output}
+                  {outputExcerpt().omittedLines > 0
+                    ? `仅显示前 ${outputExcerpt().shownLines} 行（共 ${outputExcerpt().totalLines} 行），复制输出可获取完整内容。`
+                    : "当前行内容过长，仅显示其中一部分，复制输出可获取完整内容。"}
                 </Text>
-              </Scroll>
+              ) : null}
             </View>
           ) : (
             <Text style={{ paddingLeft: 4, paddingTop: 4, fontFamily: FONT_UI, fontSize: 12, lineHeight: 16, color: C.textMuted }}>
@@ -381,11 +413,35 @@ function AICommandView(props: { entry: () => AICommandEntry; onToggle: () => voi
               alignItems: "center",
               marginTop: 6,
               paddingLeft: 3,
+              minHeight: 24,
             }}
           >
             <Text style={{ fontFamily: FONT_UI, fontSize: 11, lineHeight: 16, color: C.textMuted }}>
               {cancelled ? "已停止执行" : e().exitCode >= 0 ? `退出码 ${e().exitCode}` : "—"}
             </Text>
+            <View style={{ flexGrow: 1, minWidth: 8 }} />
+            {e().output ? (
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 2 }}>
+                <UiButton
+                  testID={`ai-cmd-copy-output-${e().id}`}
+                  label="复制输出"
+                  accessibilityLabel="复制完整命令输出"
+                  icon="copy"
+                  variant="ghost"
+                  size="xs"
+                  onPress={copyOutput}
+                />
+                {commandOutputPreview(e().output ?? "").truncated || outputExpanded() ? (
+                  <UiButton
+                    testID={`ai-cmd-toggle-output-${e().id}`}
+                    label={outputExpanded() ? "收起输出" : `展开输出（${commandOutputPreview(e().output ?? "").totalLines} 行）`}
+                    variant="ghost"
+                    size="xs"
+                    onPress={() => outputExpanded.set(!outputExpanded())}
+                  />
+                ) : null}
+              </View>
+            ) : null}
           </View>
         </View>
       ) : null}

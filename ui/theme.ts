@@ -461,21 +461,62 @@ function clampWidth(value: number, min: number, max: number, fallback: number): 
   return Math.max(min, Math.min(max, Math.round(n)));
 }
 
-function normalizeCollapsedGroups(value: unknown): Record<string, boolean> {
-  const out: Record<string, boolean> = {};
-  if (!value || typeof value !== "object" || Array.isArray(value)) return out;
-  for (const [name, collapsed] of Object.entries(value as Record<string, unknown>)) {
-    if (collapsed === true) out[name] = true;
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isSavedWidth(value: unknown, min: number, max: number): value is number {
+  return typeof value === "number" && Number.isFinite(value) && Number.isInteger(value) && value >= min && value <= max;
+}
+
+/**
+ * parseLayoutPrefs validates a persisted layout as a whole. Any malformed,
+ * out-of-range or stale field rejects the entire snapshot (null) so the caller
+ * resets every layout value instead of mixing old and default geometry.
+ */
+export function parseLayoutPrefs(raw: string): LayoutPrefs | null {
+  let data: unknown;
+  try {
+    data = JSON.parse(raw);
+  } catch {
+    return null;
   }
-  return out;
+  if (!isPlainRecord(data)) return null;
+  const { sidebarWidth, aiWidth, sidebarOpen, collapsedGroups } = data;
+  if (!isSavedWidth(sidebarWidth, LAYOUT_LIMITS.sidebarMin, LAYOUT_LIMITS.sidebarMax)) return null;
+  if (!isSavedWidth(aiWidth, LAYOUT_LIMITS.aiMin, LAYOUT_LIMITS.aiMax)) return null;
+  if (sidebarOpen !== undefined && typeof sidebarOpen !== "boolean") return null;
+  const collapsed: Record<string, boolean> = {};
+  if (collapsedGroups !== undefined) {
+    if (!isPlainRecord(collapsedGroups)) return null;
+    for (const [name, value] of Object.entries(collapsedGroups)) {
+      // Only named groups collapse. An unnamed/whitespace key is stale layout
+      // data (the old ungrouped pseudo-group) and invalidates the snapshot.
+      if (typeof value !== "boolean" || name.trim() === "") return null;
+      if (value) collapsed[name] = true;
+    }
+  }
+  return {
+    sidebarWidth,
+    aiWidth,
+    sidebarOpen: sidebarOpen ?? true,
+    collapsedGroups: collapsed,
+  };
 }
 
 // Defaults mirror M.sidebarW / M.aiW (236px / 372px), declared below.
+const DEFAULT_LAYOUT_PREFS: LayoutPrefs = {
+  sidebarWidth: 236,
+  aiWidth: 372,
+  sidebarOpen: true,
+  collapsedGroups: {},
+};
+
 const layoutState = {
-  sidebarWidth: signal<number>(236),
-  aiWidth: signal<number>(372),
-  sidebarOpen: signal<boolean>(true),
-  collapsedGroups: signal<Record<string, boolean>>({}),
+  sidebarWidth: signal<number>(DEFAULT_LAYOUT_PREFS.sidebarWidth),
+  aiWidth: signal<number>(DEFAULT_LAYOUT_PREFS.aiWidth),
+  sidebarOpen: signal<boolean>(DEFAULT_LAYOUT_PREFS.sidebarOpen ?? true),
+  collapsedGroups: signal<Record<string, boolean>>({ ...DEFAULT_LAYOUT_PREFS.collapsedGroups }),
 };
 
 /** Live layout sizes and sidebar expansion (including collapsed session groups); writes apply immediately and persist to Storage. */
@@ -519,6 +560,30 @@ const PREFS_KEY = "foxshell.appearance";
 const LAYOUT_KEY = "foxshell.layout";
 let appearanceStarted = false;
 
+function applyLayoutPrefs(prefs: LayoutPrefs): void {
+  layoutState.sidebarWidth.set(prefs.sidebarWidth);
+  layoutState.aiWidth.set(prefs.aiWidth);
+  layoutState.sidebarOpen.set(prefs.sidebarOpen ?? true);
+  layoutState.collapsedGroups.set({ ...(prefs.collapsedGroups ?? {}) });
+}
+
+function layoutSnapshot(): LayoutPrefs {
+  return {
+    sidebarWidth: layoutState.sidebarWidth(),
+    aiWidth: layoutState.aiWidth(),
+    sidebarOpen: layoutState.sidebarOpen(),
+    collapsedGroups: layoutState.collapsedGroups(),
+  };
+}
+
+function persistLayout(prefs: LayoutPrefs = layoutSnapshot()): void {
+  try {
+    void Storage.setItem(LAYOUT_KEY, JSON.stringify(prefs)).catch(() => {});
+  } catch {
+    // Persistence is best-effort (e.g. disabled in sandboxes).
+  }
+}
+
 /** initAppearance loads saved preferences and keeps them in sync. Call once. */
 export function initAppearance(): void {
   if (appearanceStarted) return;
@@ -543,26 +608,16 @@ export function initAppearance(): void {
       });
     void Storage.getItem(LAYOUT_KEY)
       .then((raw) => {
-        if (!raw) return;
-        try {
-          const data = JSON.parse(raw) as Partial<LayoutPrefs>;
-          if (typeof data.sidebarWidth === "number") {
-            layoutState.sidebarWidth.set(
-              clampWidth(data.sidebarWidth, LAYOUT_LIMITS.sidebarMin, LAYOUT_LIMITS.sidebarMax, M.sidebarW),
-            );
-          }
-          if (typeof data.aiWidth === "number") {
-            layoutState.aiWidth.set(clampWidth(data.aiWidth, LAYOUT_LIMITS.aiMin, LAYOUT_LIMITS.aiMax, M.aiW));
-          }
-          if (typeof data.sidebarOpen === "boolean") {
-            layoutState.sidebarOpen.set(data.sidebarOpen);
-          }
-          if (data.collapsedGroups !== undefined) {
-            layoutState.collapsedGroups.set(normalizeCollapsedGroups(data.collapsedGroups));
-          }
-        } catch {
-          // Ignore a corrupt layout blob; defaults stay active.
+        if (raw === null || raw === undefined) return;
+        const prefs = parseLayoutPrefs(raw);
+        if (prefs === null) {
+          // A layout that cannot be trusted is discarded as a whole: reset
+          // every value and immediately overwrite the bad persisted snapshot.
+          applyLayoutPrefs(DEFAULT_LAYOUT_PREFS);
+          persistLayout(DEFAULT_LAYOUT_PREFS);
+          return;
         }
+        applyLayoutPrefs(prefs);
       })
       .catch(() => {})
       .finally(() => {
@@ -586,18 +641,9 @@ export function initAppearance(): void {
     }
   });
   effect(() => {
-    const snapshot: LayoutPrefs = {
-      sidebarWidth: layoutState.sidebarWidth(),
-      aiWidth: layoutState.aiWidth(),
-      sidebarOpen: layoutState.sidebarOpen(),
-      collapsedGroups: layoutState.collapsedGroups(),
-    };
+    const snapshot = layoutSnapshot();
     if (!layoutHydrated) return;
-    try {
-      void Storage.setItem(LAYOUT_KEY, JSON.stringify(snapshot)).catch(() => {});
-    } catch {
-      // Persistence is best-effort (e.g. disabled in sandboxes).
-    }
+    persistLayout(snapshot);
   });
 }
 
