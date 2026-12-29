@@ -1,6 +1,7 @@
 // The About settings page: app identity, version and local data directory.
 import { Text, View } from "nsgo";
 import { openPath } from "nsgo/desktop";
+import { checkForUpdate, status } from "nsgo/updater";
 import { appVersion, localDataDir } from "xshell";
 import { C, FS, FONT_MONO, FONT_UI, R, shadowSm } from "../theme";
 import { Icon } from "../icons";
@@ -13,6 +14,34 @@ export const APP_VERSION = appVersion();
 
 function messageOf(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
+}
+
+function formatCheckTime(ms: number): string {
+  const d = new Date(ms);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+// NSGo owns the update check and its native prompts. This label only reflects
+// the updater state it publishes, so it never claims a result the built-in
+// updater did not report.
+function updateStatusText(): string {
+  try {
+    const s = status();
+    if (s.phase === "downloading") {
+      return s.total > 0 ? `正在下载更新 ${Math.round(s.fraction * 100)}%` : "正在下载更新…";
+    }
+    if (s.phase === "installing") return "正在安装更新…";
+    if (s.available) return `发现新版本 v${s.available}`;
+    if (s.capability.managed === "development") return "开发版本不参与更新检查";
+    if (s.capability.managed === "store") return "由应用商店提供更新";
+    if (s.capability.managed === "channel") return "由当前发行渠道提供更新";
+    if (s.capability.managed === "unavailable") return "当前版本未配置更新源";
+    if (s.lastCheck) return `已是最新版本 · 上次检查 ${formatCheckTime(s.lastCheck)}`;
+    return s.automaticChecks ? "自动检查已开启（每天一次）" : "尚未检查更新";
+  } catch {
+    return "暂时无法读取更新状态";
+  }
 }
 
 function openLocalDataDir() {
@@ -83,6 +112,31 @@ export function AboutPage() {
       <Card>
         <InfoRow label="应用名称" value="FoxShell" />
         <InfoRow label="版本" value={`v${APP_VERSION}`} mono />
+        <Row label="更新" compact testID="about-update-row">
+          <Text
+            testID="about-update-status"
+            style={{
+              numberOfLines: 1,
+              textOverflow: "ellipsis",
+              fontFamily: FONT_UI,
+              fontSize: FS.sm,
+              lineHeight: 18,
+              color: C.textMuted,
+            }}
+          >
+            {updateStatusText()}
+          </Text>
+          <View style={{ marginLeft: 10 }}>
+            <UiButton
+              testID="about-check-update"
+              label="检查更新"
+              icon="refresh-cw"
+              size="sm"
+              variant="secondary"
+              onPress={() => checkForUpdate()}
+            />
+          </View>
+        </Row>
         <Row label="本地数据目录" last compact testID="about-data-dir-row">
           <Text
             style={{

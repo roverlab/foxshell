@@ -59,4 +59,17 @@ export interface Tab {
   connected: boolean;
   /** Bumped to remount the terminal and reconnect after credentials change. */
   connectKey: number;
+  /** Bumped only for an explicit SFTP re-authentication of this tab. */
+  fileConnectKey: number;
+  /** Whether the SSH shell has been started for this tab. Opening files from
+   *  the sidebar creates an SFTP-only workspace until the terminal is needed. */
+  shellStarted: boolean;
+  /** The SFTP connection is created lazily on the first file action. */
+  fileOpened: boolean;
+  /** File panel state owned independently by this connection tab. */
+  fileMode: FilePanelMode;
+  /** Dual local/remote pane visibility in the right-side file column. */
+  fileLocalRight: boolean;
 }
+
+export type FilePanelMode = "collapsed" | "right";

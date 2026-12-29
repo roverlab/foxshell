@@ -4,10 +4,10 @@
 import { type AnimatedNode, type AnimatedValue, computed, createAnimatedValue, effect, signal, Text, untracked, View } from "nsgo";
 import { ContextMenu, MenuItem, MenuSeparator } from "nsgo/ui";
 import { Terminal as SshTerminal, sshLatency } from "xshell";
-import { C, EASE, FS, FONT_UI, motion, R, shadowSm, shadowXs } from "../theme";
+import { C, EASE, FS, FONT_MONO, FONT_UI, motion, R, shadowSm, shadowXs } from "../theme";
 import { AUTH_KEY, type Session, type SSHKey, type Tab } from "../data";
 import { Icon, type IconName } from "../icons";
-import { Dot, EmptyHeading, enterStyle, IconTile, StatusBar, StatusField, StatusText, UiButton, WorkspaceBar } from "../ui";
+import { Dot, EmptyHeading, IconTile, StatusBar, StatusField, StatusText, UiButton, WorkspaceBar } from "../ui";
 import { toast } from "../toast";
 
 /** Refresh intervals the status-bar latency field cycles through (ms). */
@@ -19,6 +19,7 @@ function TabItem(props: {
   tab: () => Tab;
   tabs: () => Tab[];
   active: () => boolean;
+  transferText: () => string;
   onMeasure: (width: number) => void;
   offset: () => AnimatedNode | number;
   onDrag: (x: AnimatedValue) => void;
@@ -83,7 +84,7 @@ function TabItem(props: {
         style={{
           numberOfLines: 1,
           textOverflow: "ellipsis",
-          maxWidth: 136,
+          maxWidth: props.transferText() === "" ? 136 : 108,
           fontFamily: FONT_UI,
           fontSize: 13,
           lineHeight: 18,
@@ -93,6 +94,20 @@ function TabItem(props: {
       >
         {t().title}
       </Text>
+      {props.transferText() !== "" ? (
+        <Text
+          testID={`tab-transfer-${t().id}`}
+          style={{
+            flexShrink: 0,
+            fontFamily: FONT_MONO,
+            fontSize: 10,
+            lineHeight: 16,
+            color: C.textMuted,
+          }}
+        >
+          {props.transferText()}
+        </Text>
+      ) : null}
       <View
         testID={`tab-${t().id}`}
         accessibilityLabel={t().title}
@@ -171,6 +186,7 @@ const TAB_GAP = 3;
 function TabStrip(props: {
   tabs: () => Tab[];
   activeId: () => string;
+  transferText?: (id: string) => string;
   onMove?: (id: string, to: number) => void;
   onActivate: (id: string) => void;
   onClose: (id: string) => void;
@@ -247,6 +263,7 @@ function TabStrip(props: {
           tab={() => props.tabs().find((x) => x.id === tab.id) ?? tab}
           tabs={props.tabs}
           active={() => props.activeId() === tab.id}
+          transferText={() => (props.transferText ? props.transferText(tab.id) : "")}
           onMeasure={(width) => widths.set(tab.id, width)}
           offset={() => preview().get(tab.id) ?? 0}
           onDrag={(x) => startDrag(tab.id, x)}
@@ -315,68 +332,14 @@ function TabBarAction(props: {
   );
 }
 
-/** A minimized window shown as a recoverable tab next to the pinned actions. */
-export interface MinimizedTab {
-  id: string;
-  label: string;
-  icon?: IconName;
-  onActivate: () => void;
-}
-
-function MinimizedTabItem(props: { tab: MinimizedTab }) {
-  const hover = signal(false);
-  const enter = enterStyle({ scale: 0.84, x: 18, y: -4 });
-  return (
-    <View
-      testID={`tab-minimized-${props.tab.id}`}
-      accessibilityLabel={`恢复${props.tab.label}`}
-      onPress={props.tab.onActivate}
-      onMouseEnter={() => hover.set(true)}
-      onMouseLeave={() => hover.set(false)}
-      style={[
-        {
-          height: 30,
-          maxWidth: 210,
-          paddingLeft: 9,
-          paddingRight: 12,
-          flexDirection: "row",
-          alignItems: "center",
-          gap: 6,
-          flexShrink: 0,
-          borderRadius: R.md,
-          backgroundColor: hover() ? C.bgSelected : C.bgElevated,
-          borderWidth: 1,
-          borderColor: hover() ? C.borderStrong : C.border,
-        },
-        enter(),
-      ]}
-    >
-      <Icon name={props.tab.icon ?? "folder"} size={13} color={hover() ? C.text : C.textSecondary} />
-      <Text
-        style={{
-          numberOfLines: 1,
-          textOverflow: "ellipsis",
-          flexShrink: 1,
-          fontFamily: FONT_UI,
-          fontSize: 13,
-          lineHeight: 18,
-          fontWeight: 500,
-          color: C.text,
-        }}
-      >
-        {props.tab.label}
-      </Text>
-    </View>
-  );
-}
-
 // TabBar lives at the top of the terminal column only: the draggable terminal
-// tabs scroll/clip on the left; the SFTP and AI entries stay pinned on the far
-// right of that column. The AI panel is a sibling column, parallel to the
-// terminal and its tab bar rather than placed below it.
+// tabs scroll/clip on the left; the file-panel toggle and AI entry stay pinned
+// on the far right of that column. The file manager is a toggle for the active
+// connection workspace, never another tab or a separate window.
 export function TabBar(props: {
   tabs: () => Tab[];
   activeId: () => string;
+  transferText: (id: string) => string;
   onMove: (id: string, to: number) => void;
   onActivate: (id: string) => void;
   onClose: (id: string) => void;
@@ -385,9 +348,8 @@ export function TabBar(props: {
   onCloseLeft: (id: string) => void;
   onCloseRight: (id: string) => void;
   onAdd: () => void;
-  onOpenSftp: () => void;
-  /** Minimized windows live in the middle bar, filled right to left. */
-  minimizedTabs?: () => MinimizedTab[];
+  onToggleFile: () => void;
+  fileActive: () => boolean;
   aiOpen: () => boolean;
   onToggleAi: () => void;
 }) {
@@ -396,6 +358,7 @@ export function TabBar(props: {
       <TabStrip
         tabs={props.tabs}
         activeId={props.activeId}
+        transferText={props.transferText}
         onMove={props.onMove}
         onActivate={props.onActivate}
         onClose={props.onClose}
@@ -405,24 +368,6 @@ export function TabBar(props: {
         onCloseRight={props.onCloseRight}
         onAdd={props.onAdd}
       />
-      {props.minimizedTabs && props.minimizedTabs().length > 0 ? (
-        <View
-          testID="tabbar-minimized"
-          style={{
-            height: "100%",
-            flexDirection: "row-reverse",
-            alignItems: "center",
-            gap: TAB_GAP,
-            paddingLeft: 4,
-            paddingRight: 2,
-            flexShrink: 0,
-          }}
-        >
-          <Each of={props.minimizedTabs()} key={(tab) => tab.id}>
-            {(tab) => <MinimizedTabItem tab={tab()} />}
-          </Each>
-        </View>
-      ) : null}
       <View
         style={{
           height: "100%",
@@ -434,7 +379,13 @@ export function TabBar(props: {
           flexShrink: 0,
         }}
       >
-        <TabBarAction testID="tool-sftp" label="文件" icon="folder" onPress={props.onOpenSftp} />
+        <TabBarAction
+          testID="tool-sftp"
+          label="文件"
+          icon="folder"
+          onPress={props.onToggleFile}
+          active={props.fileActive}
+        />
         <TabBarAction
           testID="ai-toggle"
           label="AI"
@@ -555,6 +506,8 @@ export function TerminalPane(props: {
   onClose: (id: string) => void;
   onReconnect: (tabId: string) => void;
   onConnectionChange: (tabId: string, connected: boolean) => void;
+  /** Hidden in dual-pane file mode while every shell stays mounted. */
+  hidden: () => boolean;
 }) {
   const hasTabs = () => props.tabs().length > 0;
   const activeTab = () => props.tabs().find((t) => t.id === props.activeId()) ?? props.tabs()[0];
@@ -567,6 +520,7 @@ export function TerminalPane(props: {
     const out: Array<{ connId: string; sessionId: string; connectKey: number }> = [];
     const seen: Record<string, boolean> = {};
     for (const t of props.tabs()) {
+      if (!t.shellStarted) continue;
       const connId = connOf(t);
       if (seen[connId]) continue;
       seen[connId] = true;
@@ -678,9 +632,10 @@ export function TerminalPane(props: {
     <View
       testID="terminal-pane"
       style={{
-        flexGrow: 1,
+        flexGrow: props.hidden() ? 0 : 1,
+        display: props.hidden() ? "none" : "flex",
         minWidth: 0,
-        height: "100%",
+        minHeight: 0,
         flexDirection: "column",
         backgroundColor: C.termBg,
       }}

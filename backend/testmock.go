@@ -98,6 +98,7 @@ func init() {
 		"testAIChatModels":       testAIChatModels,
 		"testWebDAVURL":          func() string { return "http://" + mockWebDAVAddr + "/dav/" },
 		"testS3Endpoint":         func() string { return "http://" + mockS3Addr },
+		"testSetSftpDelayMs":     func(ms int) { sftpTestDelayMs.Store(int64(ms)) },
 	})
 }
 
@@ -136,6 +137,7 @@ func prepareMockLocalFixture() string {
 		return ""
 	}
 	writeMockFixture(root, "upload-me.txt", "local fixture content\n")
+	writeMockFixture(root, "bg-upload.txt", "background transfer fixture\n")
 	if err := os.MkdirAll(filepath.Join(root, "downloads"), 0o755); err != nil {
 		return ""
 	}

@@ -30,6 +30,8 @@ type LiveResizeShell struct {
 	ActiveColor string
 	// OnResizeEnd receives the final width once the drag finishes.
 	OnResizeEnd func(float64)
+	// FullWidth makes the shell fill the remaining row without a resize handle.
+	FullWidth bool
 	Children    []core.Node
 }
 
@@ -108,6 +110,14 @@ func (r LiveResizeShell) Render(cx *core.Scope) core.Node {
 	}
 
 	panelStyle := func() core.Style {
+		if r.FullWidth {
+			return core.Style{
+				FlexGrow: 1,
+				MinWidth: core.Pt(0),
+				Height:   core.Pct(100),
+				Overflow: core.Hidden,
+			}
+		}
 		return core.Style{
 			Width:      core.Pt(width.Get()),
 			Height:     core.Pct(100),
@@ -142,13 +152,18 @@ func (r LiveResizeShell) Render(cx *core.Scope) core.Node {
 		OnPan:           onPan,
 		OnMouseEnter:    func(core.MouseEvent) { hover.Set(true) },
 		OnMouseLeave:    func(core.MouseEvent) { hover.Set(false) },
-		Style: core.Style{
-			Width:          core.Pt(gap),
-			Height:         core.Pct(100),
-			FlexShrink:     core.NoShrink,
-			AlignItems:     core.AlignCenter,
-			JustifyContent: core.JustifyCenter,
-			Cursor:         core.CursorColResize,
+		StyleFunc: func() core.Style {
+			if r.FullWidth {
+				return core.Style{Width: core.Pt(0), Height: core.Pct(100), Overflow: core.Hidden}
+			}
+			return core.Style{
+				Width:          core.Pt(gap),
+				Height:         core.Pct(100),
+				FlexShrink:     core.NoShrink,
+				AlignItems:     core.AlignCenter,
+				JustifyContent: core.JustifyCenter,
+				Cursor:         core.CursorColResize,
+			}
 		},
 		Children: []core.Node{hairline},
 	}
@@ -158,6 +173,15 @@ func (r LiveResizeShell) Render(cx *core.Scope) core.Node {
 	}
 	return core.View{
 		StyleFunc: func() core.Style {
+			if r.FullWidth {
+				return core.Style{
+					FlexGrow:   1,
+					MinWidth:   core.Pt(0),
+					Height:     core.Pct(100),
+					Direction:  core.Row,
+					Background: gapColor,
+				}
+			}
 			return core.Style{
 				Width:         core.Pt(width.Get() + core.Points(gap)),
 				Height:        core.Pct(100),

@@ -80,6 +80,10 @@ jobs:
         run: go tool nsgo check
 
       - name: Build NSGo package
+        env:
+          # 有该 Secret 时 NSGo 会为产物签名；缺少时仍允许普通分支构建，
+          # 但下面的 Release 任务会在发布前明确拒绝生成未签名的更新清单。
+          NSGO_UPDATES_KEY: ${{ secrets.NSGO_UPDATES_KEY }}
         run: go tool nsgo build -target "${{ matrix.nsgo_target }}"
 
       - name: Package Windows x64 portable zip
@@ -153,14 +157,70 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+          cache-dependency-path: go.sum
+
+      - name: Download Go modules
+        run: go mod download
+
       - name: Download artifacts
         uses: actions/download-artifact@v4
         with:
           path: release-assets
           merge-multiple: true
 
+      - name: Resolve version
+        run: |
+          version="$(tr -d ' \t\r\n' < backend/VERSION)"
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid backend/VERSION value: ${version:-<empty>}" >&2
+            exit 1
+          fi
+          if [ "${GITHUB_REF_NAME}" != "v${version}" ]; then
+            echo "Release tag ${GITHUB_REF_NAME} does not match backend/VERSION (v${version})" >&2
+            exit 1
+          fi
+          echo "FOXSHELL_VERSION=$version" >> "$GITHUB_ENV"
+
       - name: Show release files
         run: ls -R release-assets
+
+      - name: Write signed NSGo update manifest
+        env:
+          NSGO_UPDATES_KEY: ${{ secrets.NSGO_UPDATES_KEY }}
+        run: |
+          if [ -z "${NSGO_UPDATES_KEY:-}" ]; then
+            echo "::error::Repository secret NSGO_UPDATES_KEY is required to publish a signed NSGo update manifest." >&2
+            exit 1
+          fi
+          version="${FOXSHELL_VERSION}"
+          setup="release-assets/FoxShell-${version}-windows-x64-setup.exe"
+          dmg="release-assets/FoxShell-${version}-macos-arm64.dmg"
+          for file in "$setup" "$dmg"; do
+            if [ ! -f "$file" ]; then
+              echo "Missing release package: $file" >&2
+              exit 1
+            fi
+          done
+          # 用最终发布文件名生成 NSGo 原生更新清单（nsgo-update.yaml）。清单与
+          # 两个安装包上传到同一个 GitHub Release 后，应用通过
+          # releases/latest/download/nsgo-update.yaml 校验签名并检测更新。
+          go tool nsgo sign updates \
+            -o release-assets/nsgo-update.yaml \
+            -name FoxShell \
+            -app dev.nsgo.foxshell \
+            -version "$version" \
+            -page "https://github.com/${GITHUB_REPOSITORY}/releases/tag/${GITHUB_REF_NAME}" \
+            "windows_x64:setup=${setup}" \
+            "macos_arm64:dmg=${dmg}"
+          ls -l release-assets/nsgo-update.yaml
 
       - name: Upload to Release
         uses: softprops/action-gh-release@v2
@@ -170,5 +230,6 @@ jobs:
             release-assets/FoxShell-*.exe
             release-assets/FoxShell-*.zip
             release-assets/FoxShell-*.dmg
+            release-assets/nsgo-update.yaml
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

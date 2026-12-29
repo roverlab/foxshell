@@ -1616,6 +1616,7 @@ export function createAIController(ctx: AIContext): AIController {
       return visibleConversations(viewId, sid).sort((a, b) => b.updatedAt - a.updatedAt);
     },
     togglePanel: () => panelOpenSig.set(!panelOpenSig()),
+    setPanelOpen: (open: boolean) => panelOpenSig.set(open),
     openConfig,
     closeConfig,
     reloadConfig,

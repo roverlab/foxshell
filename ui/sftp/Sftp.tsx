@@ -1,16 +1,16 @@
-// The SFTP file transfer window: local files on the left, the
-// remote server's files on the right, transfer queue and log at the bottom.
-// It logs in with the same host, port, user and password as the shell session.
-// The chrome matches the shared dialog shell: a quiet title header, hairline
-// dividers, monochrome status and a 208px bottom drawer for transfers / logs.
-// Connection details are stated once in the header; each pane, row and footer
-// carries only the information that belongs to it.
-import { computed, cleanup, createAnimatedValue, effect, Scroll, signal, Text, untracked, View } from "nsgo";
+// The SFTP workspace embedded in one connection tab, shown in a right-side
+// column mutually exclusive with the AI assistant panel. The component stays
+// mounted while collapsed or while another tab is active, so its SFTP
+// connection, directories, selections, editor and transfers survive every
+// layout change. It is only unmounted when its owning connection tab closes.
+import { computed, cleanup, effect, Scroll, signal, Text, untracked, View } from "nsgo";
 import { Input } from "nsgo/base";
-import { ContextMenu, MenuItem, MenuSeparator } from "nsgo/ui";
+import { ContextMenu, MenuItem, MenuSeparator, Tooltip } from "nsgo/ui";
 import {
   localDroppedFiles,
   localList,
+  localPickDirectory,
+  localPickUploadFile,
   sftpClose,
   sftpDelete,
   sftpDownload,
@@ -22,23 +22,22 @@ import {
   type DirListing,
   type FileEntry,
 } from "xshell";
-import { C, EASE, FIELD_H, FS, FONT_MONO, FONT_UI, motion, R, scrollTheme, shadowLg } from "../theme";
-import { Icon } from "../icons";
-import { FieldBox, IconTile, INPUT_TEXT, Segmented, UiButton, UiIconButton } from "../ui";
+import { C, EASE, FS, FONT_MONO, FONT_UI, motion, R, scrollTheme } from "../theme";
+import { Icon, type IconName } from "../icons";
+import { FieldBox, INPUT_TEXT, IconTile, UiButton, UiIconButton } from "../ui";
 import { toast } from "../toast";
 import { DialogHeader, ModalFooter, ModalShell } from "../components/Dialog";
-import { AUTH_KEY, type Session, type SSHKey } from "../data";
-import { transferRoute, type TransferDirection } from "./transfer";
+import { AUTH_KEY, type FilePanelMode, type Session, type SSHKey } from "../data";
+import type { TransferDirection } from "./transfer";
 
 type RemoteState = "connecting" | "ready" | "error";
-type TransferStatus = "传输中…" | "完成" | "失败";
+type TransferStatus = "进行中" | "已完成" | "失败";
 
 interface TransferRow {
   id: number;
   name: string;
   status: TransferStatus;
   detail: string;
-  progress: string;
   size: string;
   localPath: string;
   direction: TransferDirection;
@@ -47,18 +46,169 @@ interface TransferRow {
   ok: boolean;
 }
 
-interface EditorState {
+export interface FileConfirmOptions {
+  title: string;
+  message: string;
+  confirmLabel: string;
+  danger?: boolean;
+}
+
+/** App-level confirmation service; resolves true when the user confirms. */
+export type FileConfirm = (options: FileConfirmOptions) => Promise<boolean>;
+
+export interface FileWorkspaceStatus {
+  running: number;
+  uploads: number;
+  downloads: number;
+  unsaved: boolean;
+}
+
+export interface FileEditorOverlayState {
+  owner: string;
   path: string;
   name: string;
   content: string;
   saving: boolean;
   error: string;
+  dirty: boolean;
+  onChange: (value: string) => void;
+  onSave: () => void;
+  onCancel: () => void;
+}
+
+// The editor dialog is rendered at the app root so it covers the whole window
+// even when the file panel is only a 40% dock or sits inside a hidden tab.
+export const fileEditorOverlay = signal<FileEditorOverlayState | null>(null);
+
+export function FileEditorDialog() {
+  const cur = (): FileEditorOverlayState | null => fileEditorOverlay();
+  const editSaving = () => cur()?.saving ?? false;
+  const editContent = () => cur()?.content ?? "";
+  const editError = () => cur()?.error ?? "";
+  const editPath = () => cur()?.path ?? "";
+  const close = () => {
+    const state = cur();
+    if (state) state.onCancel();
+  };
+  return (
+    <If when={fileEditorOverlay() !== null}>
+      {() => (
+        <ModalShell
+          testID="sftp-editor-dialog"
+          width={860}
+          height={620}
+          zIndex={420}
+          onEscape={close}
+        >
+          <DialogHeader
+            testID="sftp-editor-title"
+            icon="pencil"
+            title="编辑远程文件"
+            subtitle={editPath()}
+            subtitleTestID="sftp-editor-path"
+            subtitleMono
+            onClose={close}
+            closeTestID="sftp-editor-close"
+          />
+          <View
+            style={{
+              flexGrow: 1,
+              minHeight: 0,
+              flexDirection: "column",
+              gap: 8,
+              paddingLeft: 20,
+              paddingRight: 20,
+              paddingTop: 6,
+              paddingBottom: 14,
+            }}
+          >
+            {editError() !== "" ? (
+              <View
+                testID="sftp-editor-error"
+                style={{
+                  flexShrink: 0,
+                  paddingLeft: 10,
+                  paddingRight: 10,
+                  paddingTop: 7,
+                  paddingBottom: 7,
+                  borderRadius: R.md,
+                  backgroundColor: C.dangerSoft,
+                  borderWidth: 1,
+                  borderColor: C.dangerLine,
+                }}
+              >
+                <Text style={{ fontFamily: FONT_UI, fontSize: 12, lineHeight: 16, color: C.danger }}>{editError()}</Text>
+              </View>
+            ) : null}
+            <View
+              style={{
+                flexGrow: 1,
+                minHeight: 0,
+                backgroundColor: C.bgInput,
+                borderWidth: 1,
+                borderColor: C.border,
+                borderRadius: R.lg,
+                paddingLeft: 12,
+                paddingRight: 8,
+                paddingTop: 8,
+                paddingBottom: 8,
+              }}
+            >
+              <Input
+                testID="sftp-editor-input"
+                multiline={true}
+                scrollbar={true}
+                autoFocus={true}
+                value={editContent()}
+                onChange={(e) => {
+                  const state = cur();
+                  if (state) state.onChange(e.value);
+                }}
+                style={{
+                  ...INPUT_TEXT(),
+                  flexGrow: 1,
+                  minHeight: 0,
+                  height: undefined,
+                  fontFamily: FONT_MONO,
+                  fontSize: FS.sm,
+                  lineHeight: 19,
+                }}
+              />
+            </View>
+          </View>
+          <ModalFooter
+            hint={
+              <Text style={{ fontFamily: FONT_UI, fontSize: 11, lineHeight: 16, color: C.textFaint }}>
+                UTF-8 纯文本 · 保存后直接写回远程文件
+              </Text>
+            }
+          >
+            <UiButton
+              testID="sftp-editor-cancel"
+              label="取消"
+              variant="secondary"
+              disabled={editSaving()}
+              onPress={close}
+            />
+            <UiButton
+              testID="sftp-editor-save"
+              label={editSaving() ? "保存中…" : "保存"}
+              variant="primary"
+              disabled={editSaving()}
+              onPress={() => {
+                const state = cur();
+                if (state) state.onSave();
+              }}
+            />
+          </ModalFooter>
+        </ModalShell>
+      )}
+    </If>
+  );
 }
 
 const ROW_H = 30;
 
-// The palette is read inside a computed so the SFTP fields follow an
-// appearance change instead of freezing the palette they were created with.
 const inputStyle = computed(() => ({
   ...INPUT_TEXT(),
   fontFamily: FONT_MONO,
@@ -90,8 +240,7 @@ function formatSpeed(bytesPerSec: number): string {
   return `${formatSize(Math.round(bytesPerSec))}/s`;
 }
 
-// modified comes back like "2026/12/22 11:24"; the reference column is 88px
-// wide and shows "12-22 11:24".
+// modified comes back like "2026/12/22 11:24"; show "12-22 11:24".
 function formatTime(text: string): string {
   const m = /^\d{4}[-\/](\d{2})[-\/](\d{2})[ T](\d{2}:\d{2})/.exec(text ?? "");
   return m ? `${m[1]}-${m[2]} ${m[3]}` : text ?? "";
@@ -102,10 +251,14 @@ function joinRemote(dir: string, name: string): string {
   return dir + "/" + name;
 }
 
-function pctOf(row: TransferRow): number {
-  const n = parseInt(String(row.progress).replace("%", ""), 10);
-  if (!Number.isFinite(n)) return row.ok ? 100 : 0;
-  return Math.max(0, Math.min(100, n));
+function baseName(p: string): string {
+  const parts = p.split(/[\\/]/);
+  return parts[parts.length - 1] ?? p;
+}
+
+function samePath(a: string, b: string): boolean {
+  const norm = (v: string) => v.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+  return norm(a) === norm(b);
 }
 
 // ---- Building blocks ------------------------------------------------------
@@ -135,7 +288,7 @@ function FileRow(props: {
       onPress={(ev) => {
         const entry = e();
         props.onSelect();
-        if (ev.clickCount >= 2 && entry.isDir) props.onOpen(entry);
+        if (ev.clickCount >= 2) props.onOpen(entry);
       }}
       style={{
         height: ROW_H,
@@ -220,7 +373,7 @@ function FileRow(props: {
 }
 
 // FileTable is one pane's column header and scrollable rows. Rows select on a
-// click and open directories on a double click.
+// click and open (directories: enter, files: edit) on a double click.
 function FileTable(props: {
   entries: () => FileEntry[];
   selected: () => string;
@@ -241,18 +394,19 @@ function FileTable(props: {
           gap: 8,
           paddingLeft: 12,
           paddingRight: 12,
-          paddingBottom: 6,
+          paddingTop: 4,
+          paddingBottom: 4,
           borderBottomWidth: 1,
           borderBottomColor: C.borderSoft,
           flexShrink: 0,
         }}
       >
-        <Text style={{ flexGrow: 1, fontFamily: FONT_UI, fontSize: 11, lineHeight: 16, fontWeight: 500, letterSpacing: 0.4, color: C.textMuted }}>名称</Text>
+        <Text style={{ flexGrow: 1, minWidth: 0, numberOfLines: 1, textOverflow: "ellipsis", fontFamily: FONT_UI, fontSize: 11, lineHeight: 16, fontWeight: 500, letterSpacing: 0.4, color: C.textMuted }}>名称</Text>
         <Text style={{ width: 76, textAlign: "right", fontFamily: FONT_UI, fontSize: 11, lineHeight: 16, fontWeight: 500, letterSpacing: 0.4, color: C.textMuted }}>大小</Text>
         <Text style={{ width: 88, textAlign: "right", fontFamily: FONT_UI, fontSize: 11, lineHeight: 16, fontWeight: 500, letterSpacing: 0.4, color: C.textMuted }}>修改时间</Text>
       </View>
       <Scroll scrollbar={scrollTheme()} style={{ flexGrow: 1, minHeight: 0, backgroundColor: "transparent" }}>
-        <View style={{ flexDirection: "column", paddingTop: 4, paddingBottom: 8 }}>
+        <View style={{ flexDirection: "column", paddingTop: 2, paddingBottom: 6 }}>
           <Each of={props.entries()} key={(e) => e.path ?? e.name}>
             {(entry) => {
               const name = () => entry().name ?? "";
@@ -276,8 +430,8 @@ function FileTable(props: {
             }}
           </Each>
           {props.entries().length === 0 ? (
-            <View style={{ alignItems: "center", justifyContent: "center", paddingTop: 44, paddingBottom: 36, gap: 10 }}>
-              <IconTile icon="folder" size={30} iconSize={15} tone="neutral" />
+            <View style={{ alignItems: "center", justifyContent: "center", paddingTop: 30, paddingBottom: 24, gap: 8 }}>
+              <IconTile icon="folder" size={28} iconSize={14} tone="neutral" />
               <Text style={{ fontFamily: FONT_UI, fontSize: 12, lineHeight: 16, color: C.textMuted }}>
                 {props.emptyText ?? "此目录为空"}
               </Text>
@@ -289,11 +443,39 @@ function FileTable(props: {
   );
 }
 
+function TipButton(props: {
+  testID: string;
+  tip: string;
+  icon: IconName;
+  onPress: () => void;
+  active?: () => boolean;
+  tone?: "default" | "danger" | "accent";
+}) {
+  return (
+    <Tooltip
+      text={props.tip}
+      placement="bottom"
+      trigger={
+        <UiIconButton
+          testID={props.testID}
+          label={props.tip}
+          icon={props.icon}
+          size={28}
+          iconSize={15}
+          radius={R.md}
+          active={props.active}
+          tone={props.tone}
+          onPress={props.onPress}
+        />
+      }
+    />
+  );
+}
+
+// Compact per-pane path header used by the dual local/remote layout.
 function PaneHead(props: {
   label: string;
   loading?: () => boolean;
-  /** The remote pane only offers its path bar while the SFTP session is ready. */
-  showPath?: () => boolean;
   pathTestID: string;
   upTestID: string;
   upLabel: string;
@@ -305,89 +487,93 @@ function PaneHead(props: {
   onGo: () => void;
   onRefresh: () => void;
 }) {
-  const showPath = () => (props.showPath ? props.showPath() : true);
   return (
-    <View style={{ paddingLeft: 12, paddingRight: 12, paddingTop: 14, paddingBottom: 10, flexShrink: 0 }}>
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 8, height: 16, marginBottom: showPath() ? 8 : 0 }}>
-        <Text
-          style={{
-            fontFamily: FONT_UI,
-            fontSize: 11,
-            fontWeight: 600,
-            lineHeight: 16,
-            letterSpacing: 0.6,
-            color: C.textMuted,
-          }}
-        >
-          {props.label}
-        </Text>
-        <View style={{ flexGrow: 1 }} />
-        {props.loading?.() ? (
-          <Text
-            testID="sftp-remote-loading"
-            style={{
-              fontFamily: FONT_UI,
-              fontSize: 11,
-              lineHeight: 16,
-              color: C.textMuted,
-              flexShrink: 0,
-            }}
-          >
-            加载中…
-          </Text>
-        ) : null}
-      </View>
-      {showPath() ? (
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
-          <UiIconButton
-            testID={props.upTestID}
-            label={props.upLabel}
-            icon="chevron-up"
-            size={28}
-            iconSize={14}
-            radius={R.md}
-            onPress={props.onUp}
-          />
-          <FieldBox height={FIELD_H} style={{ paddingLeft: 10, paddingRight: 10 }}>
-            <View style={{ width: 14, height: 14, marginRight: 6 }}>
-              <Icon name="folder" size={14} color={C.textMuted} />
-            </View>
-            <Input
-              testID={props.pathTestID}
-              value={props.path()}
-              onChange={(e) => props.onPathChange(e.value)}
-              onSubmit={props.onGo}
-              style={inputStyle()}
-            />
-          </FieldBox>
-          <UiIconButton
-            testID={props.refreshTestID}
-            label={props.refreshLabel}
-            icon="refresh-cw"
-            size={28}
-            iconSize={14}
-            radius={R.md}
-            onPress={props.onRefresh}
-          />
+    <View
+      style={{
+        height: 36,
+        flexShrink: 0,
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 4,
+        paddingLeft: 10,
+        paddingRight: 8,
+        borderBottomWidth: 1,
+        borderBottomColor: C.borderSoft,
+      }}
+    >
+      <Text
+        style={{
+          width: 52,
+          flexShrink: 0,
+          fontFamily: FONT_UI,
+          fontSize: 11,
+          fontWeight: 600,
+          lineHeight: 16,
+          letterSpacing: 0.4,
+          color: C.textMuted,
+        }}
+      >
+        {props.label}
+      </Text>
+      <UiIconButton
+        testID={props.upTestID}
+        label={props.upLabel}
+        icon="chevron-up"
+        size={26}
+        iconSize={14}
+        radius={R.md}
+        onPress={props.onUp}
+      />
+      <FieldBox height={28} style={{ paddingLeft: 8, paddingRight: 8 }}>
+        <View style={{ width: 13, height: 13, marginRight: 5 }}>
+          <Icon name="folder" size={13} color={C.textMuted} />
         </View>
+        <Input
+          testID={props.pathTestID}
+          value={props.path()}
+          onChange={(e) => props.onPathChange(e.value)}
+          onSubmit={props.onGo}
+          style={inputStyle()}
+        />
+      </FieldBox>
+      {props.loading?.() ? (
+        <Text testID="sftp-remote-loading" style={{ flexShrink: 0, fontFamily: FONT_UI, fontSize: 11, lineHeight: 16, color: C.textMuted }}>
+          加载中
+        </Text>
       ) : null}
+      <UiIconButton
+        testID={props.refreshTestID}
+        label={props.refreshLabel}
+        icon="refresh-cw"
+        size={26}
+        iconSize={14}
+        radius={R.md}
+        onPress={props.onRefresh}
+      />
     </View>
   );
 }
 
-// ---- The SFTP window ------------------------------------------------------
+// ---- One tab's file workspace --------------------------------------------
 
-export function SftpWindow(props: {
+export function SftpWorkspace(props: {
+  tabId: string;
   session: () => Session | null;
   keys?: () => SSHKey[];
-  /** Plays the collapse animation, then hides the modal layer in place. */
-  minimized: () => boolean;
-  onMinimize: () => void;
-  onClose: () => void;
+  active: () => boolean;
+  mode: () => FilePanelMode;
+  localVisible: () => boolean;
+  initialDir?: string;
+  onDirChange?: (dir: string) => void;
+  onToggleLocal: () => void;
+  onCollapse: () => void;
   onRequestPassword: () => void;
+  onStatus: (status: FileWorkspaceStatus) => void;
+  confirm: FileConfirm;
 }) {
   const s = untracked(() => props.session());
   if (!s) return null;
+  const owner = props.tabId;
   const sessionName = s.name;
   const host = s.host;
   const port = s.port;
@@ -413,7 +599,7 @@ export function SftpWindow(props: {
   const transfers = signal<TransferRow[]>([]);
   const logs = signal<string[]>([]);
   const bottomTab = signal<"transfer" | "log">("transfer");
-  const editor = signal<EditorState | null>(null);
+  const drawerOpen = signal(false);
   // One stable open-menu state lives here rather than in a row: right-click
   // also selects the row, and a row's own state would be lost on re-render.
   const contextMenu = signal<{ pane: string; name: string } | null>(null);
@@ -425,6 +611,9 @@ export function SftpWindow(props: {
   let editRequestSeq = 0;
   let remoteListSeq = 0;
 
+  const localShown = () => props.localVisible();
+  const visible = () => props.active() && props.mode() !== "collapsed";
+
   const appendLog = (line: string) => {
     const d = new Date();
     const hh = String(d.getHours()).padStart(2, "0");
@@ -433,9 +622,6 @@ export function SftpWindow(props: {
     logs.set([...logs(), `${hh}:${mm}:${ss}  ${line}`].slice(-300));
   };
 
-  // Errors and one-off results go to the app-wide top-center toast; routine
-  // progress lives in the transfer row and the operation log, never both in a
-  // second status line.
   const notifyError = (msg: string) => {
     toast.show(msg, "error");
     appendLog(msg);
@@ -459,13 +645,11 @@ export function SftpWindow(props: {
     remote.set(l);
     remotePath.set(l.path ?? "");
     remoteSel.set("");
+    if (l.path) props.onDirChange?.(l.path);
   };
 
   const remoteEntries = computed(() => remote()?.entries ?? []);
   const localEntries = computed(() => local()?.entries ?? []);
-  // Only presence opens or closes the editor overlay. Content edits change
-  // the editor object but must not tear down and rebuild the text field.
-  const editorOpen = computed(() => editor() !== null);
 
   const loadRemote = async (dir: string) => {
     if (remoteState() !== "ready" || connID === "") return;
@@ -478,6 +662,13 @@ export function SftpWindow(props: {
     } catch (e) {
       if (disposed || seq !== remoteListSeq) return;
       const msg = errText(e);
+      // The backend reports a missing/closed SFTP session with this wording.
+      // Surface the reconnect/retry state in the file area only; the shell and
+      // AI helper are untouched.
+      if (msg.indexOf("SFTP 连接已断开") >= 0) {
+        remoteState.set("error");
+        remoteError.set(msg);
+      }
       notifyError(msg);
     } finally {
       if (!disposed && seq === remoteListSeq) remoteLoading.set(false);
@@ -485,6 +676,10 @@ export function SftpWindow(props: {
   };
 
   const connect = async () => {
+    if (connID !== "") {
+      sftpClose(connID);
+      connID = "";
+    }
     remoteState.set("connecting");
     remoteError.set("");
     appendLog(`正在连接 ${username}@${host}:${port} ...`);
@@ -498,65 +693,131 @@ export function SftpWindow(props: {
       home = res.home ?? "/";
       remoteListSeq++;
       remoteLoading.set(false);
-      applyRemote(res.listing);
+      const startDir = (props.initialDir ?? "").trim();
       remoteState.set("ready");
+      if (startDir && res.listing?.path && startDir !== res.listing.path) {
+        applyRemote(res.listing);
+        void loadRemote(startDir);
+      } else {
+        applyRemote(res.listing);
+      }
       appendLog(`已连接 ${host}:${port}，远程目录 ${home}`);
     } catch (e) {
       if (disposed) return;
       const msg = errText(e);
       remoteState.set("error");
       remoteError.set(msg);
-      notifyError(`连接失败：${msg}`);
+      appendLog(`连接失败：${msg}`);
     }
   };
 
-  // Open the window: local home on the left and the SFTP session on the right.
+  // Opening the workspace starts the local listing and the SFTP connection.
   loadLocal("");
   void connect();
   cleanup(() => {
     disposed = true;
     remoteListSeq++;
+    editRequestSeq++;
     if (connID !== "") sftpClose(connID);
+    if (fileEditorOverlay()?.owner === owner) fileEditorOverlay.set(null);
   });
 
-  // ---- Minimize / restore motion -------------------------------------------
-  // openness runs from 0 (folded into the middle bar's SFTP tab) to 1 (full
-  // modal, where a freshly opened window starts). Native-driven values keep
-  // the 60fps collapse off the JS thread.
-  // The modal stays mounted while stowed, so the live connection and any
-  // transfers continue in the background.
-  const openness = createAnimatedValue(1);
-  const stowed = signal(false);
-  const foldX = openness.interpolate({ inputRange: [0, 1], outputRange: [170, 0], extrapolate: "clamp" });
-  const foldY = openness.interpolate({ inputRange: [0, 1], outputRange: [-330, 0], extrapolate: "clamp" });
-  const foldScale = openness.interpolate({ inputRange: [0, 1], outputRange: [0.1, 1], extrapolate: "clamp" });
-  const panelOpacity = openness.interpolate({
-    inputRange: [0, 0.72, 1],
-    outputRange: [0, 0, 1],
-    extrapolate: "clamp",
-  });
-  let motionSeq = 0;
+  // Editor state lives at app level so its modal can cover the window; this
+  // host owns the actual save/close behaviour for its own SFTP connection.
+  let lastStatus = "";
   effect(() => {
-    const minimized = props.minimized();
-    const seq = ++motionSeq;
-    if (minimized) {
-      // pointer-events are already off, so the workspace is usable while the
-      // window visibly folds up into the right side of the tab bar.
-      void openness.timing(0, { duration: 260, easing: "easeIn" }).then((finished) => {
-        if (finished && seq === motionSeq && !disposed && props.minimized()) stowed.set(true);
-      });
-      return;
-    }
-    // Restore unfolds from the tab position back to full size.
-    stowed.set(false);
-    void openness.timing(1, { duration: 300, easing: "easeOut", delay: 30 });
+    const rows = transfers();
+    const ed = fileEditorOverlay();
+    const running = rows.filter((r) => r.status === "进行中");
+    const next: FileWorkspaceStatus = {
+      running: running.length,
+      uploads: running.filter((r) => r.direction === "upload").length,
+      downloads: running.filter((r) => r.direction === "download").length,
+      unsaved: !!ed && ed.owner === owner && ed.dirty,
+    };
+    const key = JSON.stringify(next);
+    if (key === lastStatus) return;
+    lastStatus = key;
+    props.onStatus(next);
   });
 
   const patchTransfer = (id: number, patch: Partial<TransferRow>) => {
     transfers.set(transfers().map((r) => (r.id === id ? { ...r, ...patch } : r)));
   };
 
-  const uploadEntry = async (picked: FileEntry) => {
+  const patchEditor = (patch: Partial<FileEditorOverlayState>) => {
+    const cur = fileEditorOverlay();
+    if (!cur || cur.owner !== owner) return;
+    fileEditorOverlay.set({ ...cur, ...patch });
+  };
+
+  const saveEditor = async () => {
+    const cur = fileEditorOverlay();
+    if (!cur || cur.owner !== owner || cur.saving) return;
+    const savingState: FileEditorOverlayState = { ...cur, saving: true, error: "" };
+    fileEditorOverlay.set(savingState);
+    try {
+      await sftpWriteText(connID, cur.path, cur.content);
+      if (disposed || fileEditorOverlay()?.owner !== owner) return;
+      fileEditorOverlay.set(null);
+      toast.show(`已保存：${cur.name}（${sessionName}）`);
+      appendLog(`保存完成：${cur.path}`);
+      const r = remote();
+      await loadRemote(r?.path ?? home);
+    } catch (e) {
+      if (disposed) return;
+      const msg = errText(e);
+      patchEditor({ saving: false, error: msg });
+      notifyError(`保存失败：${msg}`);
+    }
+  };
+
+  const closeEditor = async () => {
+    const cur = fileEditorOverlay();
+    if (!cur || cur.owner !== owner || cur.saving) return;
+    if (cur.dirty) {
+      const ok = await props.confirm({
+        title: "放弃未保存的修改？",
+        message: `${cur.path}\n有尚未保存的修改，关闭后这些修改将丢失。`,
+        confirmLabel: "放弃修改",
+        danger: true,
+      });
+      if (!ok) return;
+      if (disposed) return;
+    }
+    if (fileEditorOverlay()?.owner === owner) fileEditorOverlay.set(null);
+    editRequestSeq++;
+  };
+
+  const openRemoteEditor = async (picked: FileEntry) => {
+    const name = picked.name ?? "";
+    const target = picked.path ?? "";
+    if (!name || !target || picked.isDir) return;
+    const seq = ++editRequestSeq;
+    try {
+      const file = await sftpReadText(connID, target);
+      if (disposed || seq !== editRequestSeq) return;
+      fileEditorOverlay.set({
+        owner,
+        path: file.path ?? target,
+        name,
+        content: file.content ?? "",
+        saving: false,
+        error: "",
+        dirty: false,
+        onChange: (value: string) =>
+          patchEditor({ content: value, dirty: true, error: "" }),
+        onSave: () => void saveEditor(),
+        onCancel: () => void closeEditor(),
+      });
+    } catch (e) {
+      if (disposed || seq !== editRequestSeq) return;
+      const msg = errText(e);
+      notifyError(`无法编辑 ${name}：${msg}`);
+    }
+  };
+
+  const uploadEntry = async (picked: { name?: string; path?: string; size?: number }) => {
     const name = picked.name ?? "";
     const localFile = picked.path ?? "";
     const sizeHint = picked.size ?? 0;
@@ -568,6 +829,24 @@ export function SftpWindow(props: {
     }
     const remoteDir = r.path ?? home;
     const remoteTarget = joinRemote(remoteDir, name);
+    // Overwrite only after an explicit confirmation naming the target server
+    // and full remote path.
+    if ((r.entries ?? []).some((e) => e.name === name)) {
+      const ok = await props.confirm({
+        title: "覆盖远程文件？",
+        message: `服务器 ${sessionName} 的目标目录中已存在同名项目：\n${remoteTarget}\n继续上传将覆盖它。`,
+        confirmLabel: "覆盖并上传",
+        danger: true,
+      });
+      if (!ok || disposed) return;
+    }
+    const current = remote();
+    if (remoteState() !== "ready" || !current || (current.path ?? home) !== remoteDir) {
+      // The directory changed while the confirmation was open; never silently
+      // redirect the upload to a different directory.
+      toast.show("远程目录已变化，请重新上传。", "info");
+      return;
+    }
     const id = ++transferSeq;
     const started = Date.now();
     transfers.set([
@@ -575,10 +854,9 @@ export function SftpWindow(props: {
       {
         id,
         name,
-        status: "传输中…",
+        status: "进行中",
         detail: "",
-        progress: "0%",
-        size: formatSize(sizeHint),
+        size: sizeHint > 0 ? formatSize(sizeHint) : "—",
         localPath: localFile,
         direction: "upload",
         remotePath: remoteTarget,
@@ -595,21 +873,36 @@ export function SftpWindow(props: {
       const size = res.size ?? 0;
       const target = res.remotePath ?? remoteTarget;
       patchTransfer(id, {
-        status: "完成",
-        progress: "100%",
+        status: "已完成",
         size: formatSize(size),
         remotePath: target,
         speed: formatSpeed(size / secs),
         ok: true,
       });
-      toast.show(`上传完成：${name}`);
+      toast.show(`上传完成：${name}（${sessionName}）`);
       appendLog(`上传完成：${target}（${formatSize(size)}）`);
       await loadRemote(remoteDir);
     } catch (e) {
       if (disposed) return;
       const msg = errText(e);
-      patchTransfer(id, { status: "失败", detail: msg, progress: "-", speed: "", ok: false });
+      patchTransfer(id, { status: "失败", detail: msg, speed: "", ok: false });
       notifyError(`上传失败：${msg}`);
+    }
+  };
+
+  const uploadPicked = async () => {
+    if (remoteState() !== "ready") {
+      toast.show("SFTP 尚未连接，无法上传。", "error");
+      return;
+    }
+    try {
+      const picked = await localPickUploadFile();
+      const localFile = String(picked ?? "").trim();
+      if (localFile === "" || disposed) return;
+      await uploadEntry({ name: baseName(localFile), path: localFile, size: 0 });
+    } catch (e) {
+      if (disposed) return;
+      notifyError(`无法选择上传文件：${errText(e)}`);
     }
   };
 
@@ -646,21 +939,48 @@ export function SftpWindow(props: {
     }
   };
 
-  const downloadEntry = async (picked: FileEntry) => {
+  const downloadEntry = async (picked: FileEntry, chosenDir?: string) => {
     const name = picked.name ?? "";
     const remoteFile = picked.path ?? "";
     const sizeHint = picked.size ?? 0;
     if (!name || !remoteFile) return;
-    const l = local();
     if (remoteState() !== "ready") {
       toast.show("SFTP 尚未连接，无法下载。", "error");
       return;
     }
-    if (!l || !l.path) {
-      toast.show("本地目录尚未就绪。", "error");
+    let localDir = chosenDir ?? "";
+    if (localDir === "") {
+      const l = local();
+      if (localShown() && l && l.path) {
+        localDir = l.path;
+      } else {
+        // Single-column mode has no visible local destination: ask the user
+        // to choose one instead of guessing.
+        localDir = await pickDownloadDirectory();
+        if (localDir === "" || disposed) return;
+      }
+    }
+    let listing: DirListing | null = null;
+    try {
+      listing = localList(localDir);
+    } catch (e) {
+      notifyError(`无法使用本地目录 ${localDir}：${errText(e)}`);
       return;
     }
-    const localDir = l.path;
+    if (!listing || !listing.path) {
+      notifyError("本地目录尚未就绪。");
+      return;
+    }
+    localDir = listing.path;
+    if ((listing.entries ?? []).some((e) => e.name === name)) {
+      const ok = await props.confirm({
+        title: "覆盖本地文件？",
+        message: `本地目录中已存在同名项目：\n${joinRemote(localDir, name)}\n继续下载将覆盖它。`,
+        confirmLabel: "覆盖并下载",
+        danger: true,
+      });
+      if (!ok || disposed) return;
+    }
     const id = ++transferSeq;
     const started = Date.now();
     const sep = localDir.indexOf("\\") >= 0 && localDir.indexOf("/") < 0 ? "\\" : "/";
@@ -670,10 +990,9 @@ export function SftpWindow(props: {
       {
         id,
         name,
-        status: "传输中…",
+        status: "进行中",
         detail: "",
-        progress: "0%",
-        size: formatSize(sizeHint),
+        size: sizeHint > 0 ? formatSize(sizeHint) : "—",
         localPath: localTarget,
         direction: "download",
         remotePath: remoteFile,
@@ -690,22 +1009,38 @@ export function SftpWindow(props: {
       const size = res.size ?? 0;
       const target = res.localPath ?? localTarget;
       patchTransfer(id, {
-        status: "完成",
-        progress: "100%",
+        status: "已完成",
         size: formatSize(size),
         localPath: target,
         speed: formatSpeed(size / secs),
         ok: true,
       });
-      toast.show(`下载完成：${name}`);
+      toast.show(`下载完成：${name}（${sessionName}）`);
       appendLog(`下载完成：${target}（${formatSize(size)}）`);
-      loadLocal(localDir);
+      const cur = local();
+      if (!cur || !cur.path || samePath(cur.path, localDir)) loadLocal(localDir);
     } catch (e) {
       if (disposed) return;
       const msg = errText(e);
-      patchTransfer(id, { status: "失败", detail: msg, progress: "-", speed: "", ok: false });
+      patchTransfer(id, { status: "失败", detail: msg, speed: "", ok: false });
       notifyError(`下载失败：${msg}`);
     }
+  };
+
+  const pickDownloadDirectory = async (): Promise<string> => {
+    try {
+      const picked = await localPickDirectory();
+      return String(picked ?? "").trim();
+    } catch (e) {
+      if (!disposed) notifyError(`无法选择下载位置：${errText(e)}`);
+      return "";
+    }
+  };
+
+  const downloadToPicked = async (picked: FileEntry) => {
+    const dir = await pickDownloadDirectory();
+    if (dir === "" || disposed) return;
+    await downloadEntry(picked, dir);
   };
 
   const deleteEntry = async (picked: FileEntry) => {
@@ -718,66 +1053,25 @@ export function SftpWindow(props: {
       toast.show("SFTP 尚未连接，无法删除。", "error");
       return;
     }
+    const ok = await props.confirm({
+      title: isDir ? "删除远程目录？" : "删除远程文件？",
+      message: `服务器 ${sessionName}\n${target}${isDir ? "\n目录及其中的全部内容将被递归删除，此操作无法恢复。" : "\n此操作无法恢复。"}`,
+      confirmLabel: "删除",
+      danger: true,
+    });
+    if (!ok || disposed) return;
     const dir = r.path ?? home;
     appendLog(`删除开始：${target}`);
     try {
       await sftpDelete(connID, target);
       if (disposed) return;
-      toast.show(`已删除${isDir ? "目录" : "文件"}：${name}`);
+      toast.show(`已删除${isDir ? "目录" : "文件"}：${name}（${sessionName}）`);
       appendLog(`删除完成：${target}`);
       await loadRemote(dir);
     } catch (e) {
       if (disposed) return;
       const msg = errText(e);
       notifyError(`删除 ${name} 失败：${msg}`);
-    }
-  };
-
-  const patchEditor = (patch: Partial<EditorState>) => {
-    const cur = editor();
-    if (cur) editor.set({ ...cur, ...patch });
-  };
-
-  const closeEditor = () => {
-    if (editor()?.saving) return;
-    editRequestSeq++;
-    editor.set(null);
-  };
-
-  const openRemoteEditor = async (picked: FileEntry) => {
-    const name = picked.name ?? "";
-    const target = picked.path ?? "";
-    if (!name || !target || picked.isDir) return;
-    const seq = ++editRequestSeq;
-    try {
-      const file = await sftpReadText(connID, target);
-      if (disposed || seq !== editRequestSeq) return;
-      editor.set({ path: file.path ?? target, name, content: file.content ?? "", saving: false, error: "" });
-    } catch (e) {
-      if (disposed || seq !== editRequestSeq) return;
-      const msg = errText(e);
-      notifyError(`无法编辑 ${name}：${msg}`);
-    }
-  };
-
-  const saveEditor = async () => {
-    const cur = editor();
-    if (!cur || cur.saving) return;
-    const savingState: EditorState = { ...cur, saving: true, error: "" };
-    editor.set(savingState);
-    try {
-      await sftpWriteText(connID, cur.path, cur.content);
-      if (disposed) return;
-      editor.set(null);
-      toast.show(`已保存：${cur.name}`);
-      appendLog(`保存完成：${cur.path}`);
-      const r = remote();
-      await loadRemote(r?.path ?? home);
-    } catch (e) {
-      if (disposed) return;
-      const msg = errText(e);
-      editor.set({ ...(editor() ?? savingState), saving: false, error: msg });
-      notifyError(`保存失败：${msg}`);
     }
   };
 
@@ -791,25 +1085,25 @@ export function SftpWindow(props: {
     }
   };
 
-  const doneCount = () => transfers().filter((t) => t.status === "完成").length;
-  const runningCount = () => transfers().filter((t) => t.status === "传输中…").length;
-  const failedCount = () => transfers().filter((t) => t.status === "失败").length;
+  const runningRows = () => transfers().filter((t) => t.status === "进行中");
+  const runningCount = () => runningRows().length;
   const summaryText = () => {
     const total = transfers().length;
     if (total === 0) return "";
     const parts: string[] = [];
     const run = runningCount();
-    const fail = failedCount();
-    const done = doneCount();
+    const fail = transfers().filter((t) => t.status === "失败").length;
+    const done = transfers().filter((t) => t.status === "已完成").length;
     if (run > 0) parts.push(`${run} 个进行中`);
     if (fail > 0) parts.push(`${fail} 个失败`);
     if (done > 0 || parts.length === 0) parts.push(`${done} 个已完成`);
     return parts.join(" · ");
   };
-  const editSaving = () => editor()?.saving ?? false;
-  const editContent = () => editor()?.content ?? "";
-  const editError = () => editor()?.error ?? "";
-  const editPath = () => editor()?.path ?? "";
+  const runningSummary = () => {
+    const r = runningRows()[0];
+    if (!r) return "";
+    return `正在${r.direction === "upload" ? "上传" : "下载"} ${r.name}`;
+  };
   const setContextMenuOpen = (pane: string, name: string, open: boolean) => {
     if (open) {
       contextMenu.set({ pane, name });
@@ -819,593 +1113,533 @@ export function SftpWindow(props: {
     if (cur && cur.pane === pane && cur.name === name) contextMenu.set(null);
   };
 
+  const remotePane = (
+    <View style={{ flexGrow: 1, flexBasis: 0, minWidth: 0, flexDirection: "column" }}>
+      <PaneHead
+        label="远程文件"
+        loading={remoteLoading}
+        pathTestID="sftp-remote-path"
+        upTestID="sftp-remote-up"
+        upLabel="返回上一级远程目录"
+        refreshTestID="sftp-remote-refresh"
+        refreshLabel="刷新远程文件列表"
+        path={remotePath}
+        onPathChange={remotePath.set}
+        onUp={() => {
+          if (remoteState() !== "ready") return;
+          const p = remote()?.parent;
+          if (p) void loadRemote(p);
+        }}
+        onGo={() => {
+          if (remoteState() !== "ready") return;
+          void loadRemote(remotePath().trim());
+        }}
+        onRefresh={() => refreshSide("remote")}
+      />
+      {remoteState() === "connecting" ? (
+        <View testID="sftp-connecting" style={{ flexGrow: 1, alignItems: "center", justifyContent: "center", padding: 20, gap: 8 }}>
+          <IconTile icon="server" size={32} iconSize={15} tone="neutral" />
+          <Text testID="sftp-connecting-text" style={{ fontFamily: FONT_UI, fontSize: 12, lineHeight: 16, color: C.textMuted }}>
+            正在连接远程文件系统…
+          </Text>
+        </View>
+      ) : remoteState() === "error" ? (
+        <View testID="sftp-error" style={{ flexGrow: 1, alignItems: "center", justifyContent: "center", padding: 20, gap: 8 }}>
+          <IconTile icon="server" size={32} iconSize={15} tone="danger" />
+          <Text style={{ fontFamily: FONT_UI, fontSize: 13, lineHeight: 18, fontWeight: 500, color: C.text }}>
+            SFTP 连接失败
+          </Text>
+          <Text style={{ maxWidth: 360, fontFamily: FONT_UI, fontSize: 12, lineHeight: 18, color: C.danger, textAlign: "center" }}>
+            {remoteError()}
+          </Text>
+          <Text style={{ maxWidth: 360, fontFamily: FONT_UI, fontSize: 11, lineHeight: 16, color: C.textMuted, textAlign: "center" }}>
+            终端与 AI 助手不受影响，可继续使用。
+          </Text>
+          <View style={{ marginTop: 2, flexDirection: "row", gap: 8 }}>
+            <UiButton testID="sftp-retry" label="重新连接" size="sm" variant="secondary" onPress={() => void connect()} />
+            <UiButton testID="sftp-reauth" label="重新输入密码" size="sm" variant="secondary" onPress={props.onRequestPassword} />
+            <UiButton testID="sftp-error-collapse" label="收起" size="sm" variant="secondary" onPress={props.onCollapse} />
+          </View>
+        </View>
+      ) : (
+        <FileTable
+          entries={remoteEntries}
+          selected={remoteSel}
+          onSelect={remoteSel.set}
+          onOpen={(e) => {
+            if (e.isDir && e.path) void loadRemote(e.path);
+            else if (!e.isDir) void openRemoteEditor(e);
+          }}
+          menu={(entry) => (
+            <>
+              <MenuItem
+                testID="sftp-remote-menu-download"
+                text="下载"
+                icon="download"
+                onSelect={() => void downloadEntry(entry())}
+              />
+              <MenuItem
+                testID="sftp-remote-menu-download-to"
+                text="下载到…"
+                icon="download"
+                onSelect={() => void downloadToPicked(entry())}
+              />
+              <MenuItem
+                testID="sftp-remote-menu-edit"
+                text="编辑"
+                icon="pencil"
+                disabled={entry().isDir}
+                onSelect={() => void openRemoteEditor(entry())}
+              />
+              <MenuSeparator />
+              <MenuItem
+                testID="sftp-remote-menu-delete"
+                text="删除"
+                icon="trash"
+                variant="danger"
+                onSelect={() => void deleteEntry(entry())}
+              />
+            </>
+          )}
+          menuState={contextMenu}
+          onMenuOpenChange={setContextMenuOpen}
+          testPrefix="sftp-remote"
+          emptyText="此目录为空"
+        />
+      )}
+    </View>
+  );
+
   return (
     <View
+      testID={`file-panel-${owner}`}
+      onFileDragEnter={() => {
+        if (remoteState() === "ready") dragOver.set(true);
+      }}
+      onFileDragLeave={() => dragOver.set(false)}
+      onFileDrop={(e) => {
+        dragOver.set(false);
+        void uploadDropped(e.uris ?? []);
+      }}
       style={{
         position: "absolute",
         top: 0,
         left: 0,
         right: 0,
         bottom: 0,
-        zIndex: 200,
-        display: stowed() ? "none" : "flex",
-        pointerEvents: props.minimized() ? "none" : "auto",
+        display: visible() ? "flex" : "none",
+        flexDirection: "column",
+        backgroundColor: C.bgCanvas,
+        overflow: "hidden",
       }}
     >
+      {/* Compact file toolbar */}
       <View
-        testID="sftp-scrim"
-        style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0, backgroundColor: C.scrim, opacity: openness }}
-      />
-      <View style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0, alignItems: "center", justifyContent: "center", padding: 28 }}>
-        <View
-          testID="sftp-window"
-          onFileDragEnter={() => {
-            if (remoteState() === "ready") dragOver.set(true);
-          }}
-          onFileDragLeave={() => dragOver.set(false)}
-          onFileDrop={(e) => {
-            dragOver.set(false);
-            void uploadDropped(e.uris ?? []);
-          }}
+        testID="file-toolbar"
+        style={{
+          height: 38,
+          flexShrink: 0,
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 4,
+          paddingLeft: 8,
+          paddingRight: 6,
+          backgroundColor: C.bgPanel,
+          borderBottomWidth: 1,
+          borderBottomColor: C.borderSoft,
+        }}
+      >
+        <Text
+          testID="file-title"
           style={{
-            width: "100%",
-            height: "100%",
-            maxWidth: 1080,
-            maxHeight: 700,
-            backgroundColor: C.bgOverlay,
-            borderWidth: 1,
-            borderColor: C.border,
-            borderRadius: R.xxl,
-            boxShadow: shadowLg(),
-            flexDirection: "column",
-            overflow: "hidden",
-            opacity: panelOpacity,
-            transform: [{ translateX: foldX }, { translateY: foldY }, { scale: foldScale }],
+            flexShrink: 0,
+            fontFamily: FONT_UI,
+            fontSize: FS.md,
+            fontWeight: 600,
+            lineHeight: 18,
+            color: C.text,
           }}
         >
-          {/* window header */}
-          <View
-            style={{
-              flexShrink: 0,
-              paddingLeft: 22,
-              paddingRight: 12,
-              paddingTop: 16,
-              paddingBottom: 14,
-              borderBottomWidth: 1,
-              borderBottomColor: C.borderSoft,
-              flexDirection: "row",
-              alignItems: "center",
-            }}
-          >
-            <View style={{ flexGrow: 1, minWidth: 0, flexDirection: "column", gap: 2 }}>
-              <Text
-                testID="sftp-title"
-                style={{
-                  numberOfLines: 1,
-                  textOverflow: "ellipsis",
-                  fontFamily: FONT_UI,
-                  fontSize: 17,
-                  fontWeight: 600,
-                  lineHeight: 24,
-                  letterSpacing: -0.15,
-                  color: C.text,
-                }}
-              >
-                {`${sessionName} - 文件传输`}
+          文件管理
+        </Text>
+        <View style={{ flexGrow: 1, minWidth: 0 }} />
+        <TipButton
+          testID="sftp-upload"
+          tip={`上传文件到 ${remotePath() || home}`}
+          icon="upload"
+          onPress={() => void uploadPicked()}
+        />
+        <TipButton
+          testID="sftp-dual"
+          tip={localShown() ? "缩小显示" : "全屏显示"}
+          icon={localShown() ? "minimize-2" : "maximize-2"}
+          active={localShown}
+          onPress={props.onToggleLocal}
+        />
+        {!localShown() ? (
+          <TipButton
+            testID="sftp-close"
+            tip="收起文件面板（保留连接、目录与传输）"
+            icon="panel-right-close"
+            onPress={props.onCollapse}
+          />
+        ) : null}
+      </View>
+
+      {/* Local + remote panes */}
+      <View style={{ flexGrow: 1, minHeight: 0, flexDirection: "row" }}>
+        <View
+          testID="sftp-local-pane"
+          style={
+            localShown()
+              ? { flexGrow: 1, flexBasis: 0, minWidth: 0, flexDirection: "column" }
+              : { display: "none", width: 0, flexGrow: 0, flexShrink: 0 }
+          }
+        >
+            <PaneHead
+              label="本地文件"
+              pathTestID="sftp-local-path"
+              upTestID="sftp-local-up"
+              upLabel="返回上一级本地目录"
+              refreshTestID="sftp-local-refresh"
+              refreshLabel="刷新本地文件列表"
+              path={localPath}
+              onPathChange={localPath.set}
+              onUp={() => {
+                const p = local()?.parent;
+                if (p) loadLocal(p);
+              }}
+              onGo={() => loadLocal(localPath().trim())}
+              onRefresh={() => refreshSide("local")}
+            />
+            {localError() !== "" ? (
+              <Text style={{ paddingLeft: 14, paddingRight: 14, paddingTop: 4, paddingBottom: 4, fontFamily: FONT_UI, fontSize: 12, lineHeight: 16, color: C.danger }}>
+                {localError()}
               </Text>
-              <Text
-                testID="sftp-address"
-                style={{
-                  numberOfLines: 1,
-                  textOverflow: "ellipsis",
-                  fontFamily: FONT_MONO,
-                  fontSize: 11,
-                  lineHeight: 16,
-                  letterSpacing: -0.1,
-                  color: C.textMuted,
-                }}
-              >
-                {`sftp://${username}@${host}:${port}`}
-              </Text>
-            </View>
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 4, marginLeft: 8, flexShrink: 0 }}>
-              <UiIconButton
-                testID="sftp-minimize"
-                label="最小化文件传输窗口"
-                icon="minus"
-                iconSize={14}
-                size={26}
-                onPress={props.onMinimize}
-              />
-              <UiIconButton
-                testID="sftp-close"
-                label="关闭文件传输窗口"
-                icon="x"
-                iconSize={14}
-                size={26}
-                onPress={props.onClose}
-              />
-            </View>
-          </View>
-
-          {/* dual panes + rail */}
-          <View style={{ flexGrow: 1, minHeight: 0, flexDirection: "row" }}>
-            {/* local pane */}
-            <View style={{ flexGrow: 1, flexBasis: 0, minWidth: 0, flexDirection: "column" }}>
-              <PaneHead
-                label="本地"
-                pathTestID="sftp-local-path"
-                upTestID="sftp-local-up"
-                upLabel="返回上一级"
-                refreshTestID="sftp-local-refresh"
-                refreshLabel="刷新本地列表"
-                path={localPath}
-                onPathChange={localPath.set}
-                onUp={() => {
-                  const p = local()?.parent;
-                  if (p) loadLocal(p);
-                }}
-                onGo={() => loadLocal(localPath().trim())}
-                onRefresh={() => refreshSide("local")}
-              />
-              {localError() !== "" ? (
-                <Text style={{ paddingLeft: 14, paddingRight: 14, paddingBottom: 6, fontFamily: FONT_UI, fontSize: 12, lineHeight: 16, color: C.danger }}>
-                  {localError()}
-                </Text>
-              ) : null}
-              <FileTable
-                entries={localEntries}
-                selected={localSel}
-                onSelect={localSel.set}
-                onOpen={(e) => {
-                  if (e.path) loadLocal(e.path);
-                }}
-                menu={(entry) => (
-                  <MenuItem
-                    testID="sftp-local-menu-upload"
-                    text="上传"
-                    icon="upload"
-                    disabled={remoteState() !== "ready"}
-                    onSelect={() => void uploadEntry(entry())}
-                  />
-                )}
-                menuState={contextMenu}
-                onMenuOpenChange={setContextMenuOpen}
-                testPrefix="sftp-local"
-                emptyText="此目录为空"
-              />
-            </View>
-
-            {/* hairline divider between the local and remote panes */}
-            <View style={{ width: 1, flexShrink: 0, backgroundColor: C.borderSoft }} />
-
-            {/* remote pane */}
-            <View style={{ flexGrow: 1, flexBasis: 0, minWidth: 0, flexDirection: "column" }}>
-              <PaneHead
-                label="远程"
-                loading={remoteLoading}
-                showPath={() => remoteState() === "ready"}
-                pathTestID="sftp-remote-path"
-                upTestID="sftp-remote-up"
-                upLabel="返回上一级"
-                refreshTestID="sftp-remote-refresh"
-                refreshLabel="刷新远程列表"
-                path={remotePath}
-                onPathChange={remotePath.set}
-                onUp={() => {
-                  const p = remote()?.parent;
-                  if (p) void loadRemote(p);
-                }}
-                onGo={() => void loadRemote(remotePath().trim())}
-                onRefresh={() => refreshSide("remote")}
-              />
-
-              {remoteState() === "connecting" ? (
-                <View testID="sftp-connecting" style={{ flexGrow: 1, alignItems: "center", justifyContent: "center", padding: 24, gap: 10 }}>
-                  <IconTile icon="server" size={34} iconSize={16} tone="neutral" />
-                  <Text style={{ fontFamily: FONT_UI, fontSize: 12, lineHeight: 16, color: C.textMuted }}>
-                    正在连接远程主机…
-                  </Text>
-                </View>
-              ) : remoteState() === "error" ? (
-                <View testID="sftp-error" style={{ flexGrow: 1, alignItems: "center", justifyContent: "center", padding: 24, gap: 10 }}>
-                  <IconTile icon="server" size={34} iconSize={16} tone="danger" />
-                  <Text style={{ maxWidth: 320, fontFamily: FONT_UI, fontSize: 12, lineHeight: 18, color: C.danger, textAlign: "center" }}>
-                    {remoteError()}
-                  </Text>
-                  <View style={{ marginTop: 4, flexDirection: "row", gap: 8 }}>
-                    <UiButton testID="sftp-retry" label="重试" size="sm" variant="secondary" onPress={() => void connect()} />
-                    <UiButton testID="sftp-reauth" label="重新输入密码" size="sm" variant="primary" onPress={props.onRequestPassword} />
-                  </View>
-                </View>
-              ) : (
-                <FileTable
-                  entries={remoteEntries}
-                  selected={remoteSel}
-                  onSelect={remoteSel.set}
-                  onOpen={(e) => {
-                    if (e.isDir && e.path) void loadRemote(e.path);
-                  }}
-                  menu={(entry) => (
-                    <>
-                      <MenuItem
-                        testID="sftp-remote-menu-download"
-                        text="下载"
-                        icon="download"
-                        onSelect={() => void downloadEntry(entry())}
-                      />
-                      <MenuItem
-                        testID="sftp-remote-menu-edit"
-                        text="编辑"
-                        icon="pencil"
-                        disabled={entry().isDir}
-                        onSelect={() => void openRemoteEditor(entry())}
-                      />
-                      <MenuSeparator />
-                      <MenuItem
-                        testID="sftp-remote-menu-delete"
-                        text="删除"
-                        icon="trash"
-                        variant="danger"
-                        onSelect={() => void deleteEntry(entry())}
-                      />
-                    </>
-                  )}
-                  menuState={contextMenu}
-                  onMenuOpenChange={setContextMenuOpen}
-                  testPrefix="sftp-remote"
-                  emptyText="此目录为空"
+            ) : null}
+            <FileTable
+              entries={localEntries}
+              selected={localSel}
+              onSelect={localSel.set}
+              onOpen={(e) => {
+                if (e.isDir && e.path) loadLocal(e.path);
+              }}
+              menu={(entry) => (
+                <MenuItem
+                  testID="sftp-local-menu-upload"
+                  text="上传"
+                  icon="upload"
+                  disabled={remoteState() !== "ready"}
+                  onSelect={() => void uploadEntry(entry())}
                 />
               )}
-            </View>
-          </View>
-
-          {/* bottom drawer: transfers / logs */}
-          <View
-            style={{
-              height: 208,
-              flexShrink: 0,
-              flexDirection: "column",
-              borderTopWidth: 1,
-              borderTopColor: C.border,
-              backgroundColor: C.bgFoot,
-            }}
-          >
-            <View
-              style={{
-                flexShrink: 0,
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 8,
-                paddingLeft: 12,
-                paddingRight: 16,
-                paddingTop: 9,
-                paddingBottom: 9,
-                borderBottomWidth: 1,
-                borderBottomColor: C.borderSoft,
-              }}
-            >
-              <Segmented
-                items={[
-                  { value: "transfer", label: "传输记录", testID: "sftp-tab-transfer" },
-                  { value: "log", label: "操作日志", testID: "sftp-tab-log" },
-                ]}
-                value={bottomTab}
-                onChange={(v) => bottomTab.set(v === "log" ? "log" : "transfer")}
-              />
-              <View style={{ flexGrow: 1 }} />
-              {summaryText() !== "" ? (
-                <Text style={{ fontFamily: FONT_UI, fontSize: 11, lineHeight: 16, color: C.textMuted }}>
-                  {summaryText()}
-                </Text>
-              ) : null}
-            </View>
-
-            {bottomTab() === "transfer" ? (
-              <Scroll style={{ flexGrow: 1, minHeight: 0, backgroundColor: "transparent" }}>
-                <View style={{ paddingLeft: 8, paddingRight: 8, paddingTop: 6, paddingBottom: 8, flexDirection: "column", gap: 2 }}>
-                  {transfers().length === 0 ? (
-                    <View style={{ alignItems: "center", justifyContent: "center", paddingTop: 24, paddingBottom: 18, gap: 8 }}>
-                      <IconTile icon="upload" size={30} iconSize={15} tone="neutral" />
-                      <Text style={{ fontFamily: FONT_UI, fontSize: 12, lineHeight: 16, color: C.textMuted }}>还没有传输任务</Text>
-                    </View>
-                  ) : null}
-                  <Each of={transfers()} key={(r) => String(r.id)}>
-                    {(row) => {
-                      const r = () => row();
-                      return (
-                        <View
-                          testID={`sftp-transfer-${r().id}`}
-                          accessibilityLabel={`${r().direction === "upload" ? "上传" : "下载"} ${r().name}`}
-                          style={{
-                            flexDirection: "row",
-                            alignItems: "center",
-                            gap: 10,
-                            paddingLeft: 8,
-                            paddingRight: 8,
-                            paddingTop: 7,
-                            paddingBottom: 7,
-                            borderRadius: R.md,
-                          }}
-                        >
-                          <IconTile
-                            icon={r().direction === "upload" ? "upload" : "download"}
-                            size={26}
-                            iconSize={13}
-                            tone={r().ok ? "neutral" : "danger"}
-                          />
-                          <View style={{ flexGrow: 1, minWidth: 0, flexDirection: "column", gap: 2 }}>
-                            <Text
-                              style={{
-                                numberOfLines: 1,
-                                textOverflow: "ellipsis",
-                                fontFamily: FONT_UI,
-                                fontSize: 13,
-                                lineHeight: 18,
-                                fontWeight: 500,
-                                color: r().ok ? C.text : C.textSecondary,
-                              }}
-                            >
-                              {r().name}
-                            </Text>
-                            <Text
-                              style={{
-                                numberOfLines: 1,
-                                textOverflow: "ellipsis",
-                                fontFamily: FONT_MONO,
-                                fontSize: 11,
-                                lineHeight: 16,
-                                letterSpacing: -0.1,
-                                color: r().ok ? C.textMuted : C.danger,
-                              }}
-                            >
-                              {r().ok ? transferRoute(r().direction, r().localPath, r().remotePath) : r().detail || "传输失败"}
-                            </Text>
-                          </View>
-                          <View style={{ width: 128, flexShrink: 0, flexDirection: "column", gap: 4 }}>
-                            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
-                              <Text
-                                style={{
-                                  fontFamily: FONT_UI,
-                                  fontSize: 11,
-                                  lineHeight: 16,
-                                  fontWeight: !r().ok ? 500 : 400,
-                                  color: !r().ok ? C.danger : r().status === "传输中…" ? C.textSecondary : C.textMuted,
-                                }}
-                              >
-                                {r().status === "完成" ? "已完成" : r().status === "失败" ? "失败" : "传输中"}
-                              </Text>
-                              {r().status === "传输中…" ? (
-                                <Text style={{ fontFamily: FONT_MONO, fontSize: 11, lineHeight: 16, color: C.textMuted }}>
-                                  {pctOf(r()) + "%"}
-                                </Text>
-                              ) : null}
-                            </View>
-                            {r().status === "传输中…" ? (
-                              <View style={{ height: 3, borderRadius: R.pill, backgroundColor: C.borderSoft, overflow: "hidden" }}>
-                                <View
-                                  style={{
-                                    height: 3,
-                                    width: `${pctOf(r())}%`,
-                                    borderRadius: R.pill,
-                                    backgroundColor: C.accent,
-                                  }}
-                                />
-                              </View>
-                            ) : null}
-                          </View>
-                          <Text style={{ width: 72, flexShrink: 0, textAlign: "right", fontFamily: FONT_MONO, fontSize: 11, lineHeight: 16, color: C.textMuted }}>
-                            {r().size}
-                          </Text>
-                          <Text style={{ width: 82, flexShrink: 0, textAlign: "right", fontFamily: FONT_MONO, fontSize: 11, lineHeight: 16, color: C.textMuted }}>
-                            {r().speed || "—"}
-                          </Text>
-                        </View>
-                      );
-                    }}
-                  </Each>
-                </View>
-              </Scroll>
-            ) : (
-              <Scroll style={{ flexGrow: 1, minHeight: 0, backgroundColor: "transparent" }}>
-                <View style={{ paddingLeft: 12, paddingRight: 16, paddingTop: 8, paddingBottom: 10, flexDirection: "column" }}>
-                  {logs().length === 0 ? (
-                    <Text style={{ paddingLeft: 4, paddingTop: 4, fontFamily: FONT_UI, fontSize: 12, lineHeight: 18, color: C.textMuted }}>
-                      暂无日志
-                    </Text>
-                  ) : null}
-                  <Each of={logs()} key="index">
-                    {(line) => {
-                      const raw = () => line();
-                      const match = () => /^(\d{2}:\d{2}:\d{2})  (.*)$/.exec(raw());
-                      return (
-                        <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 12, paddingTop: 4, paddingBottom: 4 }}>
-                          {match() ? (
-                            <Text
-                              style={{
-                                width: 54,
-                                flexShrink: 0,
-                                fontFamily: FONT_MONO,
-                                fontSize: 11,
-                                lineHeight: 18,
-                                letterSpacing: -0.1,
-                                color: C.textFaint,
-                              }}
-                            >
-                              {match()![1]}
-                            </Text>
-                          ) : null}
-                          <Text
-                            style={{
-                              flexGrow: 1,
-                              minWidth: 0,
-                              fontFamily: match() ? FONT_UI : FONT_MONO,
-                              fontSize: 12,
-                              lineHeight: 18,
-                              letterSpacing: match() ? 0 : -0.1,
-                              color: C.textSecondary,
-                            }}
-                          >
-                            {match() ? match()![2] : raw()}
-                          </Text>
-                        </View>
-                      );
-                    }}
-                  </Each>
-                </View>
-              </Scroll>
-            )}
-          </View>
-
-          {/* drag-and-drop upload hint: files dropped on the window upload to the current remote directory */}
-          {dragOver() ? (
-            <View
-              testID="sftp-drop-overlay"
-              style={{
-                position: "absolute",
-                top: 0,
-                left: 0,
-                right: 0,
-                bottom: 0,
-                zIndex: 40,
-                alignItems: "center",
-                justifyContent: "center",
-                gap: 8,
-                backgroundColor: C.accentSoft,
-                borderWidth: 2,
-                borderColor: C.accent,
-                borderRadius: R.xxl,
-                pointerEvents: "none",
-              }}
-            >
-              <Icon name="upload" size={24} color={C.accent} />
-              <Text style={{ fontFamily: FONT_UI, fontSize: 14, fontWeight: 600, lineHeight: 20, color: C.accent }}>
-                松开以上传文件
-              </Text>
-              <Text
-                style={{
-                  numberOfLines: 1,
-                  textOverflow: "ellipsis",
-                  maxWidth: "80%",
-                  fontFamily: FONT_MONO,
-                  fontSize: 11,
-                  lineHeight: 16,
-                  color: C.textSecondary,
-                }}
-              >
-                {`远程目录 ${remote()?.path ?? home}`}
-              </Text>
-            </View>
-          ) : null}
+              menuState={contextMenu}
+              onMenuOpenChange={setContextMenuOpen}
+              testPrefix="sftp-local"
+              emptyText="此目录为空"
+            />
+        </View>
+        <View
+          testID="sftp-pane-divider"
+          style={localShown() ? { width: 1, flexShrink: 0, backgroundColor: C.borderSoft } : { display: "none", width: 0, flexShrink: 0 }}
+        />
+        <View
+          testID="sftp-remote-pane"
+          style={{ flexGrow: 1, flexBasis: 0, minWidth: 0, flexDirection: "column" }}
+        >
+          {remotePane}
         </View>
       </View>
 
-      {editorOpen() ? (
-        <ModalShell
-          testID="sftp-editor-dialog"
-          width={860}
-          height={620}
-          zIndex={420}
-          onEscape={closeEditor}
+      {/* Transfer record / operation log drawer */}
+      <View
+        testID="sftp-drawer"
+        style={{
+          height: drawerOpen() ? 140 : 30,
+          flexShrink: 0,
+          flexDirection: "column",
+          borderTopWidth: 1,
+          borderTopColor: C.border,
+          backgroundColor: C.bgFoot,
+        }}
+      >
+        <View
+          style={{
+            height: 30,
+            flexShrink: 0,
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 4,
+            paddingLeft: 6,
+            paddingRight: 10,
+            borderBottomWidth: drawerOpen() ? 1 : 0,
+            borderBottomColor: C.borderSoft,
+          }}
         >
-          <DialogHeader
-            testID="sftp-editor-title"
-            icon="pencil"
-            title="编辑远程文件"
-            subtitle={editPath()}
-            subtitleTestID="sftp-editor-path"
-            subtitleMono
-            onClose={closeEditor}
-            closeTestID="sftp-editor-close"
+          <UiIconButton
+            testID="sftp-drawer-toggle"
+            label={drawerOpen() ? "折叠传输记录" : "展开传输记录"}
+            icon={drawerOpen() ? "chevron-down" : "chevron-right"}
+            size={22}
+            iconSize={13}
+            radius={R.sm}
+            onPress={() => drawerOpen.set(!drawerOpen())}
           />
-
           <View
-            style={{
-              flexGrow: 1,
-              minHeight: 0,
-              flexDirection: "column",
-              gap: 8,
-              paddingLeft: 20,
-              paddingRight: 20,
-              paddingTop: 6,
-              paddingBottom: 14,
+            testID="sftp-tab-transfer"
+            accessibilityLabel="传输记录"
+            onPress={() => {
+              bottomTab.set("transfer");
+              drawerOpen.set(true);
             }}
+            style={{ paddingLeft: 4, paddingRight: 6, height: 24, justifyContent: "center", cursor: "pointer" }}
           >
-            {editError() !== "" ? (
-              <View
-                testID="sftp-editor-error"
-                style={{
-                  flexShrink: 0,
-                  paddingLeft: 10,
-                  paddingRight: 10,
-                  paddingTop: 7,
-                  paddingBottom: 7,
-                  borderRadius: R.md,
-                  backgroundColor: C.dangerSoft,
-                  borderWidth: 1,
-                  borderColor: C.dangerLine,
-                }}
-              >
-                <Text style={{ fontFamily: FONT_UI, fontSize: 12, lineHeight: 16, color: C.danger }}>{editError()}</Text>
-              </View>
-            ) : null}
-            <View
+            <Text
               style={{
-                flexGrow: 1,
-                minHeight: 0,
-                backgroundColor: C.bgInput,
-                borderWidth: 1,
-                borderColor: C.border,
-                borderRadius: R.lg,
-                paddingLeft: 12,
-                paddingRight: 8,
-                paddingTop: 8,
-                paddingBottom: 8,
+                fontFamily: FONT_UI,
+                fontSize: 12,
+                lineHeight: 16,
+                fontWeight: bottomTab() === "transfer" ? 500 : 400,
+                color: bottomTab() === "transfer" ? C.text : C.textMuted,
               }}
             >
-              <Input
-                testID="sftp-editor-input"
-                multiline={true}
-                scrollbar={true}
-                autoFocus={true}
-                value={editContent()}
-                onChange={(e) => patchEditor({ content: e.value, error: "" })}
-                style={{
-                  ...INPUT_TEXT(),
-                  flexGrow: 1,
-                  minHeight: 0,
-                  height: undefined,
-                  fontFamily: FONT_MONO,
-                  fontSize: FS.sm,
-                  lineHeight: 19,
-                }}
-              />
-            </View>
+              {`传输记录 (${transfers().length})`}
+            </Text>
           </View>
-
-          <ModalFooter
-            hint={
-              <Text style={{ fontFamily: FONT_UI, fontSize: 11, lineHeight: 16, color: C.textFaint }}>
-                UTF-8 纯文本 · 保存后直接写回远程文件
+          {drawerOpen() ? (
+            <View
+              testID="sftp-tab-log"
+              accessibilityLabel="操作日志"
+              onPress={() => bottomTab.set("log")}
+              style={{ paddingLeft: 6, paddingRight: 6, height: 24, justifyContent: "center", cursor: "pointer" }}
+            >
+              <Text
+                style={{
+                  fontFamily: FONT_UI,
+                  fontSize: 12,
+                  lineHeight: 16,
+                  fontWeight: bottomTab() === "log" ? 500 : 400,
+                  color: bottomTab() === "log" ? C.text : C.textMuted,
+                }}
+              >
+                操作日志
               </Text>
-            }
+            </View>
+          ) : null}
+          <View style={{ flexGrow: 1, minWidth: 6 }} />
+          {!drawerOpen() ? (
+            <>
+              {runningSummary() !== "" ? (
+                <Text testID="sftp-drawer-running" style={{ numberOfLines: 1, textOverflow: "ellipsis", fontFamily: FONT_UI, fontSize: 11, lineHeight: 16, color: C.textSecondary, flexShrink: 1 }}>
+                  {runningSummary()}
+                </Text>
+              ) : null}
+              {transfers().length > 0 && summaryText() !== "" ? (
+                <Text testID="sftp-drawer-summary" style={{ flexShrink: 0, fontFamily: FONT_UI, fontSize: 11, lineHeight: 16, color: C.textMuted }}>
+                  {summaryText()}
+                </Text>
+              ) : null}
+            </>
+          ) : (
+            <>
+              {summaryText() !== "" ? (
+                <Text style={{ flexShrink: 0, fontFamily: FONT_UI, fontSize: 11, lineHeight: 16, color: C.textMuted }}>
+                  {summaryText()}
+                </Text>
+              ) : null}
+              {bottomTab() === "log" && logs().length > 0 ? (
+                <UiButton
+                  testID="sftp-log-clear"
+                  label="清空记录"
+                  size="xs"
+                  variant="ghost"
+                  onPress={() => logs.set([])}
+                />
+              ) : null}
+            </>
+          )}
+        </View>
+
+        {drawerOpen() ? (
+          bottomTab() === "transfer" ? (
+            <Scroll scrollbar={scrollTheme()} style={{ flexGrow: 1, minHeight: 0, backgroundColor: "transparent" }}>
+              <View style={{ paddingLeft: 10, paddingRight: 10, paddingTop: 4, paddingBottom: 6, flexDirection: "column", gap: 1 }}>
+                {transfers().length === 0 ? (
+                  <View style={{ alignItems: "center", justifyContent: "center", paddingTop: 16, paddingBottom: 12, flexDirection: "row", gap: 8 }}>
+                    <IconTile icon="upload" size={26} iconSize={13} tone="neutral" />
+                    <Text style={{ fontFamily: FONT_UI, fontSize: 12, lineHeight: 16, color: C.textMuted }}>还没有传输任务</Text>
+                  </View>
+                ) : (
+                  <>
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: 10, paddingLeft: 4, paddingRight: 4, paddingBottom: 3 }}>
+                      <Text style={{ flexGrow: 1, fontFamily: FONT_UI, fontSize: 11, lineHeight: 16, color: C.textMuted }}>文件名称</Text>
+                      <Text style={{ width: 36, fontFamily: FONT_UI, fontSize: 11, lineHeight: 16, color: C.textMuted }}>方向</Text>
+                      <Text style={{ width: 76, textAlign: "right", fontFamily: FONT_UI, fontSize: 11, lineHeight: 16, color: C.textMuted }}>大小</Text>
+                      <Text style={{ width: 56, textAlign: "right", fontFamily: FONT_UI, fontSize: 11, lineHeight: 16, color: C.textMuted }}>状态</Text>
+                      <Text style={{ width: 72, textAlign: "right", fontFamily: FONT_UI, fontSize: 11, lineHeight: 16, color: C.textMuted }}>速度</Text>
+                    </View>
+                    <Each of={transfers()} key={(r) => String(r.id)}>
+                      {(row) => {
+                        const r = () => row();
+                        return (
+                          <View
+                            testID={`sftp-transfer-${r().id}`}
+                            accessibilityLabel={`${r().direction === "upload" ? "上传" : "下载"} ${r().name}`}
+                            style={{
+                              flexDirection: "row",
+                              alignItems: "center",
+                              gap: 10,
+                              paddingLeft: 4,
+                              paddingRight: 4,
+                              paddingTop: 4,
+                              paddingBottom: 4,
+                              borderRadius: R.sm,
+                            }}
+                          >
+                            <View style={{ flexGrow: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 7 }}>
+                              <Icon name={r().direction === "upload" ? "upload" : "download"} size={13} color={r().ok ? C.textSecondary : C.danger} />
+                              <View style={{ flexGrow: 1, minWidth: 0, flexDirection: "column" }}>
+                                <Text
+                                  style={{
+                                    numberOfLines: 1,
+                                    textOverflow: "ellipsis",
+                                    fontFamily: FONT_UI,
+                                    fontSize: 12,
+                                    lineHeight: 16,
+                                    fontWeight: 500,
+                                    color: r().ok ? C.text : C.textSecondary,
+                                  }}
+                                >
+                                  {r().name}
+                                </Text>
+                                {!r().ok && r().detail !== "" ? (
+                                  <Text style={{ numberOfLines: 1, textOverflow: "ellipsis", fontFamily: FONT_UI, fontSize: 11, lineHeight: 14, color: C.danger }}>
+                                    {r().detail}
+                                  </Text>
+                                ) : null}
+                              </View>
+                            </View>
+                            <Text style={{ width: 36, flexShrink: 0, fontFamily: FONT_UI, fontSize: 11, lineHeight: 16, color: C.textMuted }}>
+                              {r().direction === "upload" ? "上传" : "下载"}
+                            </Text>
+                            <Text style={{ width: 76, flexShrink: 0, textAlign: "right", fontFamily: FONT_MONO, fontSize: 11, lineHeight: 16, color: C.textMuted }}>
+                              {r().size}
+                            </Text>
+                            <Text
+                              style={{
+                                width: 56,
+                                flexShrink: 0,
+                                textAlign: "right",
+                                fontFamily: FONT_UI,
+                                fontSize: 11,
+                                lineHeight: 16,
+                                fontWeight: r().status === "失败" ? 500 : 400,
+                                color: r().status === "失败" ? C.danger : r().status === "进行中" ? C.textSecondary : C.textMuted,
+                              }}
+                            >
+                              {r().status}
+                            </Text>
+                            <Text style={{ width: 72, flexShrink: 0, textAlign: "right", fontFamily: FONT_MONO, fontSize: 11, lineHeight: 16, color: C.textMuted }}>
+                              {r().speed || "—"}
+                            </Text>
+                          </View>
+                        );
+                      }}
+                    </Each>
+                  </>
+                )}
+              </View>
+            </Scroll>
+          ) : (
+            <Scroll scrollbar={scrollTheme()} style={{ flexGrow: 1, minHeight: 0, backgroundColor: "transparent" }}>
+              <View style={{ paddingLeft: 12, paddingRight: 16, paddingTop: 6, paddingBottom: 8, flexDirection: "column" }}>
+                {logs().length === 0 ? (
+                  <Text style={{ paddingLeft: 4, paddingTop: 4, fontFamily: FONT_UI, fontSize: 12, lineHeight: 18, color: C.textMuted }}>
+                    暂无日志
+                  </Text>
+                ) : null}
+                <Each of={logs()} key="index">
+                  {(line) => {
+                    const raw = () => line();
+                    const match = () => /^(\d{2}:\d{2}:\d{2})  (.*)$/.exec(raw());
+                    return (
+                      <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 12, paddingTop: 3, paddingBottom: 3 }}>
+                        {match() ? (
+                          <Text
+                            style={{
+                              width: 54,
+                              flexShrink: 0,
+                              fontFamily: FONT_MONO,
+                              fontSize: 11,
+                              lineHeight: 18,
+                              letterSpacing: -0.1,
+                              color: C.textFaint,
+                            }}
+                          >
+                            {match()![1]}
+                          </Text>
+                        ) : null}
+                        <Text
+                          style={{
+                            flexGrow: 1,
+                            minWidth: 0,
+                            fontFamily: match() ? FONT_UI : FONT_MONO,
+                            fontSize: 12,
+                            lineHeight: 18,
+                            letterSpacing: match() ? 0 : -0.1,
+                            color: C.textSecondary,
+                          }}
+                        >
+                          {match() ? match()![2] : raw()}
+                        </Text>
+                      </View>
+                    );
+                  }}
+                </Each>
+              </View>
+            </Scroll>
+          )
+        ) : null}
+      </View>
+
+      {/* Drag-and-drop upload hint */}
+      {dragOver() ? (
+        <View
+          testID="sftp-drop-overlay"
+          style={{
+            position: "absolute",
+            top: 0,
+            left: 0,
+            right: 0,
+            bottom: 0,
+            zIndex: 40,
+            alignItems: "center",
+            justifyContent: "center",
+            gap: 8,
+            backgroundColor: C.accentSoft,
+            borderWidth: 2,
+            borderColor: C.accent,
+            pointerEvents: "none",
+          }}
+        >
+          <Icon name="upload" size={24} color={C.accent} />
+          <Text style={{ fontFamily: FONT_UI, fontSize: 14, fontWeight: 600, lineHeight: 20, color: C.accent }}>
+            松开以上传文件
+          </Text>
+          <Text
+            style={{
+              numberOfLines: 1,
+              textOverflow: "ellipsis",
+              maxWidth: "80%",
+              fontFamily: FONT_MONO,
+              fontSize: 11,
+              lineHeight: 16,
+              color: C.textSecondary,
+            }}
           >
-            <UiButton
-              testID="sftp-editor-cancel"
-              label="取消"
-              variant="secondary"
-              disabled={editSaving()}
-              onPress={closeEditor}
-            />
-            <UiButton
-              testID="sftp-editor-save"
-              label={editSaving() ? "保存中…" : "保存"}
-              variant="primary"
-              disabled={editSaving()}
-              onPress={() => void saveEditor()}
-            />
-          </ModalFooter>
-        </ModalShell>
+            {`${sessionName} · 远程目录 ${remote()?.path ?? home}`}
+          </Text>
+        </View>
       ) : null}
     </View>
   );

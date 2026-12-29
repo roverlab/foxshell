@@ -39,6 +39,8 @@ func init() {
 	foxMark := core.MustParseSVG(foxMarkSVG)
 	tsxui.Icons(map[string]func() *core.SVG{
 		"activity":                        lucide.Activity,
+		"arrow-left":                      lucide.ArrowLeft,
+		"arrow-right":                     lucide.ArrowRight,
 		"arrow-up":                        lucide.ArrowUp,
 		"chart-no-axes-column-increasing": lucide.ChartNoAxesColumnIncreasing,
 		"check":                           lucide.Check,
@@ -47,6 +49,7 @@ func init() {
 		"chevron-up":                      lucide.ChevronUp,
 		"circle-x":                        lucide.CircleX,
 		"clock":                           lucide.Clock,
+		"columns-2":                       lucide.Columns2,
 		"copy":                            lucide.Copy,
 		"database":                        lucide.Database,
 		"download":                        lucide.Download,
@@ -61,7 +64,9 @@ func init() {
 		"key-round":                       lucide.KeyRound,
 		"link":                            lucide.Link,
 		"lock-keyhole":                    lucide.LockKeyhole,
+		"maximize-2":                      lucide.Maximize2,
 		"message-square":                  lucide.MessageSquare,
+		"minimize-2":                      lucide.Minimize2,
 		"minus":                           lucide.Minus,
 		"moon":                            lucide.Moon,
 		"panel-left-close":                lucide.PanelLeftClose,

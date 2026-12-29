@@ -2,7 +2,7 @@
 // with -target. Tests in this file share the test binary's temporary
 // sessions file, so each test creates its own uniquely named sessions.
 import { expect, open, test } from "nsgo/test";
-import { loadAIConfig, loadAIChats, saveAIChats, saveAIConfig, testAIChatModels, testAIOpenCodeSessions, testSftpLocalDir, testWebDAVURL, testS3Endpoint, saveKeys, saveSessions, loadSessions, saveSyncConfig, loadSyncConfig, getTerminalFont, setTerminalFont, listTerminalFonts, appVersion } from "xshell";
+import { loadAIConfig, loadAIChats, saveAIChats, saveAIConfig, testAIChatModels, testAIOpenCodeSessions, testSftpLocalDir, testSetSftpDelayMs, testWebDAVURL, testS3Endpoint, saveKeys, saveSessions, loadSessions, saveSyncConfig, loadSyncConfig, getTerminalFont, setTerminalFont, listTerminalFonts, appVersion } from "xshell";
 
 import { transferRoute } from "../ui/sftp/transfer";
 import { uiKey } from "../ui/data";
@@ -30,6 +30,7 @@ declare module "xshell" {
   export function loadAIChats(): string;
   export function saveAIChats(data: string): void;
   export function testSftpLocalDir(): string;
+  export function testSetSftpDelayMs(ms: number): void;
   export function testAIOpenCodeSessions(reset?: boolean): string[];
   export function testAIChatModels(reset: boolean): string[];
   export function testWebDAVURL(): string;
@@ -421,24 +422,27 @@ test("tab context menu copies a tab and closes others, left tabs and right tabs"
   await app.waitFor("id:tab-tab-menu-b", { state: "gone" });
 });
 
-test("opening SFTP for a session without a stored password asks for one first", async () => {
+test("opening files for a session without a stored password asks for one first", async () => {
   const app = await openWide();
   await fillSession(app, { name: "sftp-nopass", host: "127.0.0.1", port: "1" });
   await app.press("id:dialog-ok");
   await app.waitFor("id:new-session-dialog", { state: "gone" });
   await app.waitFor("id:session-sftp-nopass");
-  // The title-bar transfer action asks for a password first.
-  await app.press("id:tool-sftp");
+  // 左侧「打开文件」在缺少凭据时先请求密码，不提前创建标签页。
+  await app.rightClick("id:session-sftp-nopass");
+  await app.waitFor("id:session-menu-open-file");
+  await app.press("id:session-menu-open-file");
   await app.waitFor("id:password-dialog");
   expect(app.value("id:password-endpoint")).toBe("root@127.0.0.1:1");
 
-  // Cancelling leaves the SFTP window closed.
+  // 取消后不创建文件工作区。
   await app.press("id:password-cancel");
   await app.waitFor("id:password-dialog", { state: "gone" });
-  expect(app.shows("id:sftp-window")).toBe(false);
+  expect(app.shows("id:file-toolbar")).toBe(false);
+  expect(app.shows("id:terminal-empty")).toBe(true);
 });
 
-test("SFTP reuses the session password, reports a failed login and lets the user retry", async () => {
+test("the file panel embeds in the tab, reports a failed SFTP login and lets the user retry", async () => {
   const app = await openWide();
   await fillSession(app, {
     name: "sftp-box",
@@ -450,18 +454,19 @@ test("SFTP reuses the session password, reports a failed login and lets the user
   await app.waitFor("id:new-session-dialog", { state: "gone" });
 
   await app.press("id:tool-sftp");
-  await app.waitFor("id:sftp-window");
-  expect(app.texts()).toContain("sftp-box - 文件传输");
-  // The connection is stated once in the window header and not repeated in the panes.
-  expect(app.texts()).toContain("sftp://root@127.0.0.1:1");
-  expect(app.texts()).not.toContain("sftp://127.0.0.1");
-  expect(app.texts()).not.toContain(" · root@127.0.0.1:1");
+  await app.waitFor("id:file-panel-sftp-box");
+  // 文件面板嵌入当前连接工作区：没有独立弹窗与遮罩，终端仍可使用。
+  expect(app.shows("id:sftp-scrim")).toBe(false);
+  expect(app.shows("id:sftp-window")).toBe(false);
+  expect(app.shows("id:terminal-pane")).toBe(true);
+  expect(app.shows("id:file-toolbar")).toBe(true);
 
-  // The stored password was used: the closed port is reported in the pane.
+  // 已保存的密码被复用；端口未开放的错误只显示在文件区域内。
   await app.waitFor("id:sftp-error");
   expect(app.texts()).toContain("连接被拒绝，请检查主机地址和端口。");
+  expect(app.shows("id:terminal-pane")).toBe(true);
 
-  // Re-entering the password remounts the window and retries.
+  // 重新输入密码只会重连该 Tab 的 SFTP 工作区。
   await app.press("id:sftp-reauth");
   await app.waitFor("id:password-dialog");
   expect(app.value("id:password-endpoint")).toBe("root@127.0.0.1:1");
@@ -470,9 +475,10 @@ test("SFTP reuses the session password, reports a failed login and lets the user
   await app.waitFor("id:password-dialog", { state: "gone" });
   await app.waitFor("id:sftp-error");
 
-  // Closing returns to the shell window.
+  // 收起文件面板后终端恢复可用。
   await app.press("id:sftp-close");
-  await app.waitFor("id:sftp-window", { state: "gone" });
+  await app.waitFor("id:file-panel-sftp-box", { state: "gone" });
+  expect(app.shows("id:terminal-pane")).toBe(true);
   expect(app.shows("id:sidebar")).toBe(true);
 });
 
@@ -485,15 +491,20 @@ test("SFTP context menus upload, download, edit and delete files", async () => {
     username: "tester",
     password: "s3cret",
   });
-  await app.press("id:dialog-ok");
+  await app.press("id:dialog-connect");
   await app.waitFor("id:new-session-dialog", { state: "gone" });
   await app.press("id:tool-sftp");
-  await app.waitFor("id:sftp-window");
+  await app.waitFor("id:file-panel-sftp-actions");
   await app.waitFor("id:sftp-remote-entry-notes.txt");
 
-  // The middle rail's upload/download buttons are gone; actions live in menus.
-  expect(app.shows("id:sftp-upload")).toBe(false);
+  // 工具栏提供上传、双栏切换与收起；下载入口在远程文件右键菜单。
+  expect(app.shows("id:sftp-upload")).toBe(true);
+  expect(app.shows("id:sftp-dual")).toBe(true);
   expect(app.shows("id:sftp-download")).toBe(false);
+  // 右侧文件栏默认只展示远程文件。
+  expect(app.shows("id:sftp-local-pane")).toBe(false);
+  await app.press("id:sftp-dual");
+  await app.waitFor("id:sftp-local-pane");
 
   // Local files offer upload on right-click. Point the local pane at the
   // mock test fixture so the test never touches the user's real Desktop.
@@ -508,6 +519,15 @@ test("SFTP context menus upload, download, edit and delete files", async () => {
   await app.press("id:sftp-local-menu-upload");
   await app.waitFor("id:sftp-remote-entry-upload-me.txt", { timeout: 8000 });
   expect(hasText(app, "上传完成：upload-me.txt")).toBe(true);
+  // 再次上传同名文件必须先确认覆盖，并明确目标服务器与完整远程路径。
+  await app.rightClick("id:sftp-local-entry-upload-me.txt");
+  await app.waitFor("id:sftp-local-menu-upload");
+  await app.press("id:sftp-local-menu-upload");
+  await app.waitFor("id:confirm-dialog");
+  expect(hasText(app, "覆盖远程文件？")).toBe(true);
+  expect(hasText(app, "/upload-me.txt")).toBe(true);
+  await app.press("id:confirm-cancel");
+  await app.waitFor("id:confirm-dialog", { state: "gone" });
 
   // Remote files offer download / edit / delete.
   await app.rightClick("id:sftp-remote-entry-notes.txt");
@@ -520,6 +540,14 @@ test("SFTP context menus upload, download, edit and delete files", async () => {
   expect(app.value("id:sftp-editor-input")).toBe("hello mock sftp\n第二行\n");
   await app.clear("id:sftp-editor-input");
   await app.type("id:sftp-editor-input", "edited content");
+  // 有未保存修改时取消编辑会先确认；拒绝放弃则保留编辑器与修改内容。
+  await app.press("id:sftp-editor-cancel");
+  await app.waitFor("id:confirm-dialog");
+  expect(hasText(app, "放弃未保存的修改？")).toBe(true);
+  await app.press("id:confirm-cancel");
+  await app.waitFor("id:confirm-dialog", { state: "gone" });
+  expect(app.shows("id:sftp-editor-dialog")).toBe(true);
+  expect(app.value("id:sftp-editor-input")).toBe("edited content");
   await app.press("id:sftp-editor-save");
   await app.waitFor("id:sftp-editor-dialog", { state: "gone" });
   expect(hasText(app, "已保存：notes.txt")).toBe(true);
@@ -551,61 +579,270 @@ test("SFTP context menus upload, download, edit and delete files", async () => {
   await app.press("id:sftp-remote-menu-download");
   await app.waitFor("id:sftp-local-entry-notes.txt", { timeout: 8000 });
   expect(hasText(app, "下载完成：notes.txt")).toBe(true);
+  // 下载到已有同名文件的本地目录时同样先确认覆盖。
+  await app.rightClick("id:sftp-remote-entry-notes.txt");
+  await app.waitFor("id:sftp-remote-menu-download");
+  await app.press("id:sftp-remote-menu-download");
+  await app.waitFor("id:confirm-dialog");
+  expect(hasText(app, "覆盖本地文件？")).toBe(true);
+  await app.press("id:confirm-cancel");
+  await app.waitFor("id:confirm-dialog", { state: "gone" });
 
   // Delete a remote file; the refreshed remote listing drops the row.
   await app.rightClick("id:sftp-remote-entry-delete-me.txt");
   await app.waitFor("id:sftp-remote-menu-delete");
   await app.press("id:sftp-remote-menu-delete");
+  // 删除前确认并展示完整的远程路径。
+  await app.waitFor("id:confirm-dialog");
+  expect(hasText(app, "/delete-me.txt")).toBe(true);
+  await app.press("id:confirm-ok");
   await app.waitFor("id:sftp-remote-entry-delete-me.txt", { state: "gone" });
   expect(hasText(app, "已删除文件：delete-me.txt")).toBe(true);
 });
 
-test("SFTP minimizes without closing and restores its live window", async () => {
+test("the file panel opens in the right column, hides AI and preserves live state", async () => {
   const app = await openWide();
-  await startMockSession(app, "sftp-minimize-live");
+  await startMockSession(app, "file-layout");
+  await app.waitFor("id:ai-panel");
+  expect(app.shows("id:terminal-pane")).toBe(true);
+  expect(app.shows("id:file-toolbar")).toBe(false);
+
   await app.press("id:tool-sftp");
-  await app.waitFor("id:sftp-window");
+  await app.waitFor("id:file-panel-file-layout");
+  await app.waitFor("id:sftp-remote-entry-notes.txt");
+  // 文件面板在右侧显示，AI 自动关闭，终端保持可用；默认只显示远程列表。
+  expect(app.shows("id:terminal-pane")).toBe(true);
+  expect(app.shows("id:ai-panel")).toBe(false);
+  expect(app.shows("id:file-title")).toBe(true);
+  expect(hasText(app, "文件管理")).toBe(true);
+  expect(app.shows("id:sftp-local-pane")).toBe(false);
+  expect(app.shows("id:sftp-scrim")).toBe(false);
+  // 单栏也能输入目录并回车切换。
+  expect(app.shows("id:sftp-remote-path")).toBe(true);
+  const rootPath = app.value("id:sftp-remote-path");
+  await app.clear("id:sftp-remote-path");
+  await app.type("id:sftp-remote-path", `${rootPath}/docs`);
+  await app.submit("id:sftp-remote-path");
+  await app.waitFor("id:sftp-remote-entry-guide.md");
+  await app.press("id:sftp-remote-up");
+  await app.waitFor("id:sftp-remote-entry-docs");
+  // 默认折叠传输记录，只保留一行摘要。
+  expect(app.shows("id:sftp-tab-log")).toBe(false);
+
+  // 进入子目录，随后收起/重新打开应恢复同一目录与同一连接。
+  await app.press("id:sftp-remote-entry-docs");
+  await app.press("id:sftp-remote-entry-docs");
+  await app.waitFor("id:sftp-remote-entry-guide.md");
+  const docsPath = app.value("id:sftp-remote-path");
+
+  await app.press("id:sftp-dual");
+  await app.waitFor("id:sftp-local-pane");
+  // 双栏自动占满中间 + 右侧全部宽度，终端隐藏但连接不中断。
+  expect(app.shows("id:terminal-pane")).toBe(false);
+  expect(app.shows("id:sftp-resizer")).toBe(false);
+  expect(app.shows("id:sftp-remote-path")).toBe(true);
+  expect(app.shows("id:sftp-local-path")).toBe(true);
+  expect(app.shows("id:sftp-close")).toBe(false);
+  // 终端在后台保持连接，不因面板切换而重连或断开。
+  expect(app.shows("id:tab-dot-online-file-layout")).toBe(true);
+
+  await app.press("id:sftp-dual");
+  await app.waitFor("id:sftp-local-pane", { state: "gone" });
+  expect(app.shows("id:terminal-pane")).toBe(true);
+  expect(app.shows("id:ai-panel")).toBe(false);
+  expect(app.value("id:sftp-remote-path")).toBe(docsPath);
+  expect(app.shows("id:tab-dot-online-file-layout")).toBe(true);
+  expect(app.shows("id:sftp-tab-log")).toBe(false);
+
+  // 再次点击「文件」收起面板，整个右侧栏隐藏（不自动切到 AI）；文件连接仍在后台。
+  await app.press("id:tool-sftp");
+  await app.waitFor("id:file-panel-file-layout", { state: "gone" });
+  expect(app.shows("id:terminal-pane")).toBe(true);
+  expect(app.shows("id:ai-panel")).toBe(false);
+
+  await app.press("id:tool-sftp");
+  await app.waitFor("id:file-panel-file-layout");
+  expect(app.shows("id:ai-panel")).toBe(false);
+  expect(app.value("id:sftp-remote-path")).toBe(docsPath);
+});
+
+test("sidebar 打开文件 shows the right-side SFTP column and hides AI", async () => {
+  const app = await openWide();
+  await saveSession(app, {
+    name: "direct-file",
+    host: "127.0.0.1",
+    port: "38902",
+    username: "tester",
+    password: "s3cret",
+  });
+  await app.waitFor("id:session-direct-file");
+  await app.rightClick("id:session-direct-file");
+  await app.waitFor("id:session-menu-open-file");
+  expect(hasText(app, "打开终端")).toBe(true);
+  await app.press("id:session-menu-open-file");
+  await app.waitFor("id:file-panel-direct-file");
   await app.waitFor("id:sftp-remote-entry-notes.txt");
 
-  // Move away from the default local directory so restore can prove the
-  // original mounted window, not a fresh connection, came back.
+  // 右侧文件栏：默认单栏远程，终端保持连接且 AI 关闭。
+  expect(app.shows("id:sftp-local-pane")).toBe(false);
+  expect(app.shows("id:terminal-pane")).toBe(true);
+  expect(app.shows("id:ai-panel")).toBe(false);
+  await app.waitFor("id:tab-dot-online-direct-file", { timeout: 8000 });
+  expect(app.shows("id:file-toolbar")).toBe(true);
+  expect(app.shows("id:sftp-remote-entry-notes.txt")).toBe(true);
+});
+
+test("dragging the file panel divider updates and persists the column width", async () => {
+  const app = await openWide();
+  await startMockSession(app, "file-drag-split");
+  await app.press("id:tool-sftp");
+  await app.waitFor("id:file-panel-file-drag-split");
+  await app.waitFor("id:sftp-resizer");
+  const readWidth = () => Number(JSON.parse(app.storage()["foxshell.layout"] ?? "{}").aiWidth ?? 372);
+  const before = readWidth();
+  await app.drag("id:sftp-resizer", { x: -70, y: 0 });
+  await app.wait(80);
+  const after = readWidth();
+  expect(after).toBeGreaterThan(before);
+  await app.drag("id:sftp-resizer", { x: 50, y: 0 });
+  await app.wait(80);
+  expect(readWidth()).toBeLessThan(after);
+  // 调整分栏尺寸不会重连终端。
+  expect(app.shows("id:tab-dot-online-file-drag-split")).toBe(true);
+  expect(app.shows("id:terminal-pane")).toBe(true);
+});
+
+test("AI and SFTP are mutually exclusive in the right column", async () => {
+  const app = await openWide();
+  await startMockSession(app, "file-ai-toggle");
+  await app.waitFor("id:ai-panel");
+  await app.press("id:tool-sftp");
+  await app.waitFor("id:file-panel-file-ai-toggle");
+  expect(app.shows("id:ai-panel")).toBe(false);
+  expect(app.shows("id:terminal-pane")).toBe(true);
+
+  // 点击 AI：收起文件栏并展开 AI。
+  await app.press("id:ai-toggle");
+  expect(app.shows("id:ai-panel")).toBe(true);
+  expect(app.shows("id:file-panel-file-ai-toggle")).toBe(false);
+
+  // 用户主动收起 AI 后，文件面板保持收起。
+  await app.press("id:ai-toggle");
+  await app.waitFor("id:ai-panel", { state: "gone" });
+  expect(app.shows("id:file-panel-file-ai-toggle")).toBe(false);
+  // 在 SFTP 展开时收起 SFTP，也只隐藏右侧栏，不自动展开 AI。
+  await app.press("id:tool-sftp");
+  await app.waitFor("id:file-panel-file-ai-toggle");
+  await app.press("id:tool-sftp");
+  await app.waitFor("id:file-panel-file-ai-toggle", { state: "gone" });
+  expect(app.shows("id:ai-panel")).toBe(false);
+  // 再次点击「文件」显示 SFTP 并关闭 AI。
+  await app.press("id:tool-sftp");
+  await app.waitFor("id:file-panel-file-ai-toggle");
+  expect(app.shows("id:ai-panel")).toBe(false);
+  await app.press("id:ai-toggle");
+  await app.waitFor("id:ai-panel");
+  expect(app.shows("id:file-panel-file-ai-toggle")).toBe(false);
+  expect(app.shows("id:terminal-pane")).toBe(true);
+});
+
+test("multiple connection tabs keep independent file workspaces for the same server", async () => {
+  const app = await openWide();
+  await startMockSession(app, "file-split-tab");
+  await app.press("id:tool-sftp");
+  await app.waitFor("id:file-panel-file-split-tab");
+  await app.waitFor("id:sftp-remote-entry-docs");
+  await app.press("id:sftp-remote-entry-docs");
+  await app.press("id:sftp-remote-entry-docs");
+  await app.waitFor("id:sftp-remote-entry-guide.md");
+  const firstPath = app.value("id:sftp-remote-path");
+
+  // 同一保存会话打开第二个终端 Tab：新工作区默认不展开文件面板。
+  await app.press("id:session-file-split-tab");
+  await app.press("id:session-file-split-tab");
+  await app.waitFor("id:tab-file-split-tab-2");
+  await app.waitFor("id:tab-dot-online-file-split-tab-2", { timeout: 8000 });
+  expect(app.shows("id:file-toolbar")).toBe(false);
+
+  await app.press("id:tool-sftp");
+  await app.waitFor("id:file-panel-file-split-tab-2");
+  await app.waitFor("id:sftp-remote-entry-docs");
+  const secondPath = app.value("id:sftp-remote-path");
+  expect(secondPath).not.toBe(firstPath);
+
+  // 切回第一个 Tab：原目录与列表仍在；第二个 Tab 的工作区保持隐藏但挂载。
+  await app.press("id:tab-file-split-tab");
+  await app.waitFor("id:file-panel-file-split-tab");
+  expect(app.value("id:sftp-remote-path")).toBe(firstPath);
+  expect(app.shows("id:sftp-remote-entry-guide.md")).toBe(true);
+  expect(app.shows("id:file-panel-file-split-tab-2")).toBe(false);
+
+  await app.press("id:tab-file-split-tab-2");
+  await app.waitFor("id:file-panel-file-split-tab-2");
+  expect(app.value("id:sftp-remote-path")).toBe(secondPath);
+  expect(app.shows("id:sftp-remote-entry-docs")).toBe(true);
+});
+
+test("a transfer continues while collapsed or switching tabs and closing warns first", async () => {
+  const app = await openWide();
+  await startMockSession(app, "file-bg");
+  await app.press("id:tool-sftp");
+  await app.waitFor("id:file-panel-file-bg");
+  await app.waitFor("id:sftp-remote-entry-notes.txt");
+
+  // 第二个同会话 Tab 用来验证切换连接后传输仍在原目标继续。
+  await app.press("id:session-file-bg");
+  await app.press("id:session-file-bg");
+  await app.waitFor("id:tab-file-bg-2");
+  await app.waitFor("id:tab-dot-online-file-bg-2", { timeout: 8000 });
+  await app.press("id:tab-file-bg");
+  await app.waitFor("id:file-panel-file-bg");
+
+  await app.press("id:sftp-dual");
+  await app.waitFor("id:sftp-local-pane");
   await app.clear("id:sftp-local-path");
   await app.type("id:sftp-local-path", testSftpLocalDir());
   await app.submit("id:sftp-local-path");
-  await app.waitFor("id:sftp-local-entry-upload-me.txt");
-  const chosenLocal = app.value("id:sftp-local-path");
+  await app.waitFor("id:sftp-local-entry-bg-upload.txt");
 
-  await app.press("id:sftp-minimize");
-  await app.waitFor("id:sftp-window", { state: "gone" });
-  await app.waitFor("id:tab-minimized-sftp");
-  expect(app.texts()).toContain("sftp-minimize-live · 文件传输");
-  expect(app.shows("id:sftp-scrim")).toBe(false);
+  testSetSftpDelayMs(2500);
+  try {
+    await app.rightClick("id:sftp-local-entry-bg-upload.txt");
+    await app.waitFor("id:sftp-local-menu-upload");
+    await app.press("id:sftp-local-menu-upload");
+    await app.waitFor("id:tab-transfer-file-bg");
+    await waitForText(app, "↑1");
 
-  // With the modal layer out of the way, the rest of the app stays usable.
-  await app.press("id:open-settings");
-  await app.waitFor("id:ai-config-dialog");
-  await app.press("id:ai-config-close");
-  await app.waitFor("id:ai-config-dialog", { state: "gone" });
-  await app.waitFor("id:tab-minimized-sftp");
+    // 收起文件面板：传输继续，Tab 上的轻量状态提示仍在。
+    await app.press("id:tool-sftp");
+    await app.waitFor("id:file-panel-file-bg", { state: "gone" });
+    expect(app.shows("id:terminal-pane")).toBe(true);
+    expect(app.shows("id:tab-transfer-file-bg")).toBe(true);
 
-  // Restoring from the middle bar's SFTP tab returns to the same directory.
-  await app.press("id:tab-minimized-sftp");
-  await app.waitFor("id:sftp-window");
-  await app.waitFor("id:sftp-remote-entry-notes.txt");
-  expect(app.value("id:sftp-local-path")).toBe(chosenLocal);
-  expect(app.shows("id:tab-minimized-sftp")).toBe(false);
+    // 切到另一个连接再回来：文件连接和传输目标都不变。
+    await app.press("id:tab-file-bg-2");
+    expect(app.shows("id:file-toolbar")).toBe(false);
+    await app.press("id:tab-file-bg");
+    expect(app.shows("id:tab-transfer-file-bg")).toBe(true);
 
-  // The 文件 entry also re-shows the minimized window instead of replacing it.
-  await app.press("id:sftp-minimize");
-  await app.waitFor("id:sftp-window", { state: "gone" });
-  await app.press("id:tool-sftp");
-  await app.waitFor("id:sftp-window");
-  expect(app.value("id:sftp-local-path")).toBe(chosenLocal);
+    // 关闭仍在传输的连接：先确认，取消后 Tab 与任务都保留。
+    await app.press("id:tab-close-file-bg");
+    await app.waitFor("id:confirm-dialog");
+    expect(hasText(app, "关闭连接？")).toBe(true);
+    expect(hasText(app, "正在传输，关闭连接将中断传输")).toBe(true);
+    await app.press("id:confirm-cancel");
+    await app.waitFor("id:confirm-dialog", { state: "gone" });
+    expect(app.shows("id:tab-file-bg")).toBe(true);
 
-  // Only an explicit close removes the window and its minimized entry.
-  await app.press("id:sftp-close");
-  await app.waitFor("id:sftp-window", { state: "gone" });
-  expect(app.shows("id:tab-minimized-sftp")).toBe(false);
+    // 重新展开文件面板；完成提示包含服务器名称，Tab 状态提示消失。
+    await app.press("id:tool-sftp");
+    await app.waitFor("id:file-panel-file-bg");
+    await waitForText(app, "上传完成：bg-upload.txt（file-bg）");
+    await app.waitFor("id:tab-transfer-file-bg", { state: "gone", timeout: 8000 });
+    await app.waitFor("id:sftp-remote-entry-bg-upload.txt", { timeout: 8000 });
+  } finally {
+    testSetSftpDelayMs(0);
+  }
 });
 
 // ---- AI assistant ----------------------------------------------------------
@@ -661,6 +898,10 @@ async function startMockSession(app: TestApp, name: string) {
   await app.press("id:dialog-connect");
   await app.waitFor("id:new-session-dialog", { state: "gone" });
   await app.waitFor(`id:tab-dot-online-${name}`, { timeout: 8000 });
+  if (!app.shows("id:ai-panel")) {
+    await app.press("id:ai-toggle");
+    await app.waitFor("id:ai-panel");
+  }
 }
 
 async function sendAIMessage(app: TestApp, text: string) {
@@ -1703,6 +1944,10 @@ test("AI unloads an inactive session's history and discards an unowned new conve
   await app.press(`id:session-${firstName}`);
   await app.press(`id:session-${firstName}`);
   await app.waitFor(`id:tab-${firstName}`, { timeout: 8000 });
+  if (!app.shows("id:ai-panel")) {
+    await app.press("id:ai-toggle");
+    await app.waitFor("id:ai-panel");
+  }
   await app.waitFor("id:ai-session-btn");
   await app.press("id:ai-session-btn");
   await app.waitFor("id:ai-session-menu");
@@ -3174,11 +3419,15 @@ test("main page follows the static HTML chrome, icons and footer menus", async (
   await app.waitFor("id:sidebar");
   expect(app.shows("id:sidebar-brand")).toBe(true);
 
-  // Right AI panel header has no in-panel collapse icon; its 38px header,
-  // message area and 32px status bar remain.
+  // Right AI panel header offers history, new conversation and close; its 38px
+  // header, message area and 32px status bar remain.
   expect(app.shows("id:ai-session-btn")).toBe(true);
   expect(app.shows("id:ai-session-new")).toBe(true);
-  expect(app.shows("id:ai-collapse")).toBe(false);
+  expect(app.shows("id:ai-panel-close")).toBe(true);
+  await app.press("id:ai-panel-close");
+  await app.waitFor("id:ai-panel", { state: "gone" });
+  await app.press("id:ai-toggle");
+  await app.waitFor("id:ai-panel");
   // No conversation yet: the 32px status bar stays as an empty slot.
   expect(app.shows("id:ai-statusbar")).toBe(true);
   expect(app.shows("id:ai-stats")).toBe(false);
@@ -3272,6 +3521,23 @@ test("About opens the local data directory with the Open button", async () => {
   await app.wait(100);
   expect(hasText(app, "无法打开本地数据目录")).toBe(false);
   expect(app.shows("id:about-page")).toBe(true);
+});
+
+test("About checks for updates through the NSGo built-in updater", async () => {
+  const app = await openWide();
+  app.onUpdateCheck(() => ({ shown: false, version: "9.9.9", notes: "测试更新说明" }));
+  await app.press("id:open-settings");
+  await app.waitFor("id:ai-config-dialog");
+  await app.press("id:ai-tab-about");
+  await app.waitFor("id:about-page");
+  await app.waitFor("id:about-update-row");
+  expect(app.shows("id:about-update-status")).toBe(true);
+
+  await app.press("id:about-check-update");
+  await app.waitUntil(() => app.updateChecks().length === 1);
+  expect(app.updateChecks()).toEqual([{ background: false }]);
+  // The status label reflects the release NSGo's updater found.
+  await waitForText(app, "发现新版本 v9.9.9");
 });
 
 test("About menu items map to About, update check and quit actions", () => {
@@ -4034,7 +4300,7 @@ test("S3 sync lists time-named objects and allows upload, pull and delete", asyn
   });
 });
 
-test("SFTP opens for a session selected in the tree after a restart", async () => {
+test("opening files from the sidebar works for a saved session after a restart", async () => {
   const name = "sftp-selected-after-restart";
   const app = await openWide();
   await fillSession(app, {
@@ -4050,9 +4316,16 @@ test("SFTP opens for a session selected in the tree after a restart", async () =
 
   const reopened = await openWide();
   await reopened.waitFor(`id:session-${name}`);
+  // 单击只选中会话，不创建连接；右键「打开文件」才直接显示右侧文件栏。
   await reopened.press(`id:session-${name}`);
-  await reopened.press("id:tool-sftp");
-  await reopened.waitFor("id:sftp-window", { timeout: 8000 });
+  expect(reopened.shows("id:file-toolbar")).toBe(false);
+  await reopened.rightClick(`id:session-${name}`);
+  await reopened.waitFor("id:session-menu-open-file");
+  await reopened.press("id:session-menu-open-file");
+  await reopened.waitFor(`id:file-panel-${name}`, { timeout: 8000 });
+  await reopened.waitFor("id:sftp-remote-entry-notes.txt", { timeout: 8000 });
+  expect(reopened.shows("id:terminal-pane")).toBe(true);
+  expect(reopened.shows("id:ai-panel")).toBe(false);
 });
 
 test("dragging sidebar sessions reorders within a group and persists to the sessions store", async () => {

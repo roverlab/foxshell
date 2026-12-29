@@ -12,6 +12,8 @@ import { C } from "./theme";
 /** Every Lucide icon registered for this app in main.go. */
 export type IconName =
   | "activity"
+  | "arrow-left"
+  | "arrow-right"
   | "arrow-up"
   | "chart-no-axes-column-increasing"
   | "check"
@@ -20,6 +22,7 @@ export type IconName =
   | "chevron-up"
   | "circle-x"
   | "clock"
+  | "columns-2"
   | "copy"
   | "database"
   | "download"
@@ -34,7 +37,9 @@ export type IconName =
   | "key-round"
   | "link"
   | "lock-keyhole"
+  | "maximize-2"
   | "message-square"
+  | "minimize-2"
   | "minus"
   | "moon"
   | "panel-left-close"

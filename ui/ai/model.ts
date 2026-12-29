@@ -251,6 +251,7 @@ export interface AIController {
   activeConversationId: () => string;
   conversations: () => AIConversation[];
   togglePanel: () => void;
+  setPanelOpen: (open: boolean) => void;
   openConfig: () => void;
   closeConfig: () => void;
   reloadConfig: () => void;

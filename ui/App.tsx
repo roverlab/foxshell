@@ -1,4 +1,4 @@
-import { effect, mount, Storage, signal, untracked, View, Text } from "nsgo";
+import { computed, effect, mount, Storage, signal, untracked, View, Text } from "nsgo";
 import {
   loadKeys,
   loadSessions,
@@ -25,9 +25,15 @@ import {
 import { TitleBar } from "./components/TitleBar";
 import { Sidebar } from "./components/Sidebar";
 import { SyncPasswordDialog } from "./components/SyncPasswordDialog";
-import { type MinimizedTab, TabBar, TerminalPane } from "./terminal/Terminal";
+import { TabBar, TerminalPane } from "./terminal/Terminal";
 import { initTerminalAppearance, terminalAppearance, terminalSchemeToWire } from "./terminal/appearance";
-import { SftpWindow } from "./sftp/Sftp";
+import {
+  FileEditorDialog,
+  SftpWorkspace,
+  fileEditorOverlay,
+  type FileConfirm,
+  type FileWorkspaceStatus,
+} from "./sftp/Sftp";
 import {
   ConfirmDialog,
   GroupDialog,
@@ -63,12 +69,12 @@ import {
   type Session,
   type SSHKey,
   type Tab,
+  type FilePanelMode,
 } from "./data";
 
 // Tab numbers count up within one run of the app; tabs themselves are never
 // restored on a cold start (only the saved sessions are).
 let tabSeq = 0;
-let debugTrace = "";
 
 function makeSessionId(existing: Session[]): string {
   let id = newUUID();
@@ -241,11 +247,24 @@ function App() {
   const notice = signal(stored.error);
   const infoVisible = signal(true);
   const dialog = signal<{ mode: "new" | "edit"; sessionId?: string } | null>(null);
-  const sftpSessionId = signal<string | null>(null);
-  // Minimizing only hides the SFTP overlay; the mounted window keeps its
-  // connection, directory state and running transfers until it is closed.
-  const sftpMinimized = signal(false);
   const passwordPrompt = signal<{ tabId: string; sessionId: string; forSftp?: boolean } | null>(null);
+  // Set only when a file workspace is waiting for its first password. After
+  // the password dialog succeeds the pending tab opens the right-side panel.
+  const pendingOpenFile = signal<{ sessionId: string; tabId: string; openMode: "right" } | null>(null);
+  // Per-tab file workspace activity: running transfers feed the tab badge and
+  // the close-connection confirmation. Entries disappear with their tab.
+  const fileStatus = signal<Record<string, FileWorkspaceStatus>>({});
+  // Remember each tab's remote directory so switching between single/dual
+  // layouts (which restyles the resize shell) restores the same directory.
+  const fileDirByTab = signal<Record<string, string>>({});
+  // One app-level confirmation service shared by file operations and closing
+  // tabs. It returns a promise so callers can await the user's decision.
+  const pendingConfirm = signal<{
+    options: { title: string; message: string; confirmLabel: string; danger?: boolean };
+    resolve: (ok: boolean) => void;
+  } | null>(null);
+  // The file panel occupies a right-side column, mutually exclusive with the
+  // AI panel, so both share the persisted right-column width.
   const confirmDelete = signal<Session | null>(null);
   const groupDialog = signal<{ mode: "rename"; group: string } | { mode: "new" } | null>(null);
   const confirmDeleteGroup = signal<string | null>(null);
@@ -369,6 +388,73 @@ function App() {
   };
   const selected = (): Session | null => sessions().find((s) => s.id === selectedSession()) ?? null;
 
+  const patchTab = (id: string, patch: Partial<Tab>) => {
+    tabs.set(tabs().map((t) => (t.id === id ? { ...t, ...patch } : t)));
+  };
+
+  // Most-recently-used bookkeeping for tabs of the same saved session. It is
+  // only used by "打开文件" to pick which existing workspace to activate.
+  const tabLastUsed = new Map<string, number>();
+  let tabUseClock = 0;
+  const touchTab = (id: string) => {
+    tabUseClock += 1;
+    tabLastUsed.set(id, tabUseClock);
+  };
+  const mostRecentTabForSession = (sessionId: string): Tab | null => {
+    const matching = tabs().filter((t) => t.sessionId === sessionId);
+    if (matching.length === 0) return null;
+    return matching.reduce((best, t) => ((tabLastUsed.get(t.id) ?? 0) > (tabLastUsed.get(best.id) ?? 0) ? t : best));
+  };
+
+  const askConfirm: FileConfirm = (options) =>
+    new Promise<boolean>((resolve) => {
+      pendingConfirm.set({ options, resolve });
+    });
+
+  const settleConfirm = (ok: boolean) => {
+    const pending = pendingConfirm();
+    pendingConfirm.set(null);
+    if (pending) pending.resolve(ok);
+  };
+
+  const updateFileStatus = (tabId: string, status: FileWorkspaceStatus) => {
+    const cur = fileStatus()[tabId];
+    if (
+      cur &&
+      cur.running === status.running &&
+      cur.uploads === status.uploads &&
+      cur.downloads === status.downloads &&
+      cur.unsaved === status.unsaved
+    ) {
+      return;
+    }
+    fileStatus.set({ ...fileStatus(), [tabId]: status });
+  };
+
+  const fileTabs = computed(() => tabs().filter((t) => t.fileOpened));
+  const filePanelActive = (): boolean => {
+    const t = currentTab();
+    return !!t && t.fileMode !== "collapsed";
+  };
+  // Dual local/remote layout takes over the full center + right workspace;
+  // single-column layout keeps the terminal on the left and SFTP on the right.
+  const fileDualActive = (): boolean => {
+    const t = currentTab();
+    return !!t && t.fileMode !== "collapsed" && t.fileLocalRight;
+  };
+  const relayoutSoon = () => {
+    // Terminal grids recompute after the surrounding flex layout settles.
+    setTimeout(() => relayoutTerminals(), 0);
+  };
+  const transferText = (id: string): string => {
+    const st = fileStatus()[id];
+    if (!st || st.running <= 0) return "";
+    const parts: string[] = [];
+    if (st.uploads > 0) parts.push(`↑${st.uploads}`);
+    if (st.downloads > 0) parts.push(`↓${st.downloads}`);
+    return parts.join(" ");
+  };
+
   // The AI panel follows only the active terminal tab. A single click on a
   // sidebar connection only selects that row; switching tabs (or opening a tab)
   // is what changes the visible conversation.
@@ -390,12 +476,12 @@ function App() {
   };
   const ai = createAIController({ sessionId: aiSessionId, viewId: aiViewId, execTabId: aiExecTabId });
 
-  // Showing or hiding the AI panel resizes the terminal column by layout
-  // alone. Nudge mounted terminals to redraw at their new width so their grid,
-  // PTY winsize and status-bar size stay in sync without reconnecting SSH.
+  // Showing or hiding the right-side AI/SFTP panel resizes the terminal column
+  // by layout alone. Nudge mounted terminals to redraw at their new width so
+  // their grid, PTY winsize and status-bar size stay in sync without reconnecting SSH.
   let lastPanelOpen = ai.panelOpen();
   effect(() => {
-    const open = ai.panelOpen();
+    const open = ai.panelOpen() || filePanelActive() || fileDualActive();
     if (open === lastPanelOpen) return;
     lastPanelOpen = open;
     relayoutTerminals();
@@ -598,6 +684,11 @@ function App() {
       connId: id,
       connected: false,
       connectKey: 0,
+      fileConnectKey: 0,
+      shellStarted: true,
+      fileOpened: false,
+      fileMode: "collapsed",
+      fileLocalRight: false,
     };
   };
 
@@ -610,6 +701,7 @@ function App() {
     const tab = newTab(s);
     tabs.set([...tabs(), tab]);
     activeId.set(tab.id);
+    touchTab(tab.id);
     selectSession(s.id);
     ai.onTabActivated(tab.id);
   };
@@ -617,6 +709,7 @@ function App() {
   const activateTab = (id: string) => {
     const tab = tabs().find((t) => t.id === id);
     activeId.set(id);
+    touchTab(id);
     if (tab) selectSession(tab.sessionId);
     ai.onTabActivated(id);
   };
@@ -624,7 +717,7 @@ function App() {
   // Close one or more tabs in one state update. When the active tab is being
   // closed, prefer the surviving tab that asked for the action (close others /
   // left / right), then the nearest survivor to its left, then to its right.
-  const closeTabs = (ids: string[], preferredActiveId?: string) => {
+  const closeTabsNow = (ids: string[], preferredActiveId?: string) => {
     const list = tabs();
     const closing = new Set(ids.filter((id) => list.some((t) => t.id === id)));
     if (closing.size === 0) return;
@@ -664,10 +757,54 @@ function App() {
     }
     const prompt = passwordPrompt();
     for (const id of closing) ai.dropTab(id);
+    if (closing.size > 0) {
+      const nextStatus = { ...fileStatus() };
+      for (const id of closing) {
+        delete nextStatus[id];
+        tabLastUsed.delete(id);
+      }
+      fileStatus.set(nextStatus);
+    }
     if (prompt && prompt.tabId !== "" && closing.has(prompt.tabId)) {
       passwordPrompt.set(null);
     }
+    const pending = pendingOpenFile();
+    if (pending && pending.tabId !== "" && closing.has(pending.tabId)) {
+      pendingOpenFile.set(null);
+    }
     if (nextActive && nextActive !== activeBefore) ai.onTabActivated(nextActive);
+  };
+
+  // Closing one or several connection tabs checks every workspace being closed
+  // and merges all running transfers / unsaved editors into one confirmation.
+  const closeTabs = (ids: string[], preferredActiveId?: string) => {
+    const list = tabs();
+    const closing = ids.filter((id) => list.some((t) => t.id === id));
+    if (closing.length === 0) return;
+    let running = 0;
+    let unsaved = 0;
+    for (const id of closing) {
+      const st = fileStatus()[id];
+      if (!st) continue;
+      running += st.running;
+      if (st.unsaved) unsaved += 1;
+    }
+    if (running === 0 && unsaved === 0) {
+      closeTabsNow(closing, preferredActiveId);
+      return;
+    }
+    const lines: string[] = [];
+    if (running > 0) lines.push(`当前连接还有 ${running} 个文件正在传输，关闭连接将中断传输。`);
+    if (unsaved > 0) lines.push(`当前连接有 ${unsaved} 个远程文件尚未保存，关闭连接将丢失修改。`);
+    if (closing.length > 1) lines.push(`本次将关闭 ${closing.length} 个连接标签。`);
+    void askConfirm({
+      title: "关闭连接？",
+      message: lines.join("\n"),
+      confirmLabel: running > 0 ? "中断并关闭" : "放弃修改并关闭",
+      danger: true,
+    }).then((ok) => {
+      if (ok) closeTabsNow(closing, preferredActiveId);
+    });
   };
 
   const closeTab = (id: string) => closeTabs([id]);
@@ -741,6 +878,7 @@ function App() {
     const tab = newTab(s);
     tabs.set([...list.slice(0, idx + 1), tab, ...list.slice(idx + 1)]);
     activeId.set(tab.id);
+    touchTab(tab.id);
     selectSession(s.id);
     ai.onTabActivated(tab.id);
     toast.show(`已复制标签页：${s.name}`);
@@ -858,7 +996,8 @@ function App() {
     const next = sessions().filter((s) => s.id !== target.id);
     sessions.set(next);
     persist(next);
-    // Close the tabs and the SFTP window that belonged to the deleted session.
+    // Close every workspace (terminal + SFTP) that belonged to the deleted
+    // session. This runs after the explicit delete-session confirmation.
     const doomed = tabs().filter((t) => t.sessionId === target.id);
     if (doomed.length > 0) {
       const remaining = tabs().filter((t) => t.sessionId !== target.id);
@@ -869,17 +1008,22 @@ function App() {
         nextActive = remaining.length > 0 ? remaining[remaining.length - 1].id : "";
         activeId.set(nextActive);
       }
-      for (const t of doomed) ai.dropTab(t.id);
+      const nextStatus = { ...fileStatus() };
+      for (const t of doomed) {
+        ai.dropTab(t.id);
+        delete nextStatus[t.id];
+        tabLastUsed.delete(t.id);
+      }
+      fileStatus.set(nextStatus);
       if (activeDeleted && nextActive) ai.onTabActivated(nextActive);
     }
     if (selectedSession() === target.id) {
       selectSession(next.length > 0 ? next[next.length - 1].id : "");
     }
     const prompt = passwordPrompt();
-    if (prompt && prompt.sessionId === target.id) passwordPrompt.set(null);
-    if (sftpSessionId() === target.id) {
-      sftpSessionId.set(null);
-      sftpMinimized.set(false);
+    if (prompt && prompt.sessionId === target.id) {
+      passwordPrompt.set(null);
+      pendingOpenFile.set(null);
     }
     confirmDelete.set(null);
     toast.show(`已删除连接：${target.name}`);
@@ -1013,73 +1157,202 @@ function App() {
     passwordPrompt.set({ tabId: tab.id, sessionId: tab.sessionId });
   };
 
+  const fileAuthReady = (s: Session): boolean => {
+    if (s.authType === AUTH_KEY) return keys().some((k) => k.id === s.keyId);
+    return s.password !== "";
+  };
+
+  // Ask for credentials before opening/activating a file workspace. For key
+  // sessions a missing saved key is reported instead of asking for a password
+  // that would never be sent.
+  const requestFileAuth = (s: Session, targetTabId: string, openMode: "right") => {
+    if (s.authType === AUTH_KEY && !keys().some((k) => k.id === s.keyId)) {
+      toast.show(`会话「${s.name}」使用的 SSH 密钥不存在，请编辑会话后重试。`, "error");
+      return;
+    }
+    pendingOpenFile.set({ sessionId: s.id, tabId: targetTabId, openMode });
+    passwordPrompt.set({ tabId: targetTabId, sessionId: s.id, forSftp: true });
+  };
+
   const submitPassword = (password: string) => {
     const p = passwordPrompt();
-    debugTrace = JSON.stringify({ p, tabs: tabs().map((t) => ({ id: t.id, connId: t.connId, ck: t.connectKey, sid: t.sessionId })) });
     if (!p) return;
     const next = sessions().map((s) => (s.id === p.sessionId ? { ...s, password } : s));
     sessions.set(next);
     persist(next);
+    const pending = pendingOpenFile();
+    pendingOpenFile.set(null);
+    passwordPrompt.set(null);
     if (p.forSftp) {
-      sftpSessionId.set(p.sessionId);
-      sftpMinimized.set(false);
-    } else if (p.tabId !== "") {
+      if (pending && pending.sessionId === p.sessionId) {
+          const updated = next.find((s) => s.id === p.sessionId);
+          if (updated) {
+            openFileForSession(updated, pending.tabId || undefined);
+          }
+        return;
+      }
+      // Explicit re-authentication of an already open SFTP workspace remounts
+      // only that tab's file host with the new credential.
+      if (p.tabId !== "") {
+        const tab = tabs().find((t) => t.id === p.tabId);
+        if (tab) patchTab(tab.id, { fileConnectKey: tab.fileConnectKey + 1 });
+      }
+      return;
+    }
+    if (p.tabId !== "") {
       // Reconnect only the tab that asked for the password.
       tabs.set(
         tabs().map((t) =>
           t.id === p.tabId ? { ...t, connectKey: t.connectKey + 1, connected: false } : t,
         ),
       );
-      toast.show("DBG " + JSON.stringify({ p, tabs: tabs().map((t) => ({ id: t.id, connId: t.connId, ck: t.connectKey })) }));
     }
-    passwordPrompt.set(null);
   };
 
-  // Open the file transfer window for the active tab's session, or for the
-  // session selected in the tree when no tab is open. It reuses the shell
-  // session's credentials; password sessions without a stored password ask
-  // for one first.
-  const openSftp = () => {
-    // Keep one SFTP session at a time: while it is minimized, 文件 restores
-    // that live window instead of discarding its state and reconnecting.
-    if (sftpSessionId()) {
-      sftpMinimized.set(false);
+  // Open (or reuse) the right-side file workspace for a sidebar session:
+  // 1. the current tab already belongs to that session -> show it;
+  // 2. otherwise the most recently used tab of that session -> activate it;
+  // 3. otherwise create a new tab with SFTP open.
+  const openFileForSession = (s: Session, reuseTabId?: string) => {
+    if (!fileAuthReady(s)) {
+      const explicit = reuseTabId ? tabs().find((t) => t.id === reuseTabId) : null;
+      let targetId = explicit ? explicit.id : "";
+      if (targetId === "") {
+        const cur = currentTab();
+        if (cur && cur.sessionId === s.id) targetId = cur.id;
+        else {
+          const recent = mostRecentTabForSession(s.id);
+          if (recent) targetId = recent.id;
+        }
+      }
+      requestFileAuth(s, targetId, "right");
       return;
     }
+    if (reuseTabId) {
+      const target = tabs().find((t) => t.id === reuseTabId);
+      if (target && target.sessionId === s.id) {
+        patchTab(target.id, { fileOpened: true, fileMode: "right", shellStarted: true });
+        ai.setPanelOpen(false);
+        activateTab(target.id);
+        return;
+      }
+    }
+    const cur = currentTab();
+    if (cur && cur.sessionId === s.id) {
+      patchTab(cur.id, { fileOpened: true, fileMode: "right", shellStarted: true });
+      ai.setPanelOpen(false);
+      activateTab(cur.id);
+      relayoutSoon();
+      return;
+    }
+    const recent = mostRecentTabForSession(s.id);
+    if (recent) {
+      patchTab(recent.id, { fileOpened: true, fileMode: "right", shellStarted: true });
+      ai.setPanelOpen(false);
+      activateTab(recent.id);
+      relayoutSoon();
+      return;
+    }
+    const base = newTab(s);
+    const fileTab: Tab = {
+      ...base,
+      shellStarted: true,
+      fileOpened: true,
+      fileMode: "right",
+    };
+    tabs.set([...tabs(), fileTab]);
+    activeId.set(fileTab.id);
+    touchTab(fileTab.id);
+    selectSession(s.id);
+    ai.onTabActivated(fileTab.id);
+    ai.setPanelOpen(false);
+    relayoutSoon();
+  };
+
+  // The 文件 button toggles the right-side SFTP column, mutually exclusive
+  // with the AI assistant column.
+  const toggleFilePanel = () => {
     const tab = currentTab();
-    const s = tab ? resolve(tab.sessionId) : selected();
-    if (!s) {
-      // Routine feedback belongs in the top-center toast; the page itself
-      // stays untouched (the top notice bar is reserved for storage errors).
-      toast.show("没有可用的连接：请先新建或选择一个连接。", "info");
+    if (!tab) {
+      toast.show("没有可用的连接：请先打开一个连接标签。", "info");
       return;
     }
-    const keyReady = s.authType === AUTH_KEY && keys().some((k) => k.id === s.keyId);
-    if (!keyReady && !s.password) {
-      passwordPrompt.set({ tabId: tab ? tab.id : "", sessionId: s.id, forSftp: true });
-      return;
+    if (!filePanelActive()) {
+      const s = resolve(tab.sessionId);
+      if (!s) return;
+      if (!fileAuthReady(s)) {
+        requestFileAuth(s, tab.id, "right");
+        return;
+      }
+      patchTab(tab.id, { fileOpened: true, fileMode: "right", shellStarted: true });
+      ai.setPanelOpen(false);
+    } else {
+      // Collapsing SFTP hides the right column completely; it does not
+      // implicitly switch to AI.
+      patchTab(tab.id, { fileMode: "collapsed" });
     }
-    sftpSessionId.set(s.id);
-    sftpMinimized.set(false);
+    relayoutSoon();
   };
 
-  // A minimized SFTP window becomes a tab in the middle column's tab bar.
-  // Tabs are listed right-to-left (newest first at the far right), so future
-  // minimized tasks stack leftward from the 文件 / AI actions.
-  const minimizedTabs = (): MinimizedTab[] => {
-    const id = sftpSessionId();
-    if (!id || !sftpMinimized()) return [];
-    const s = resolve(id);
-    if (!s) return [];
-    return [
-      {
-        id: "sftp",
-        label: `${s.name} · 文件传输`,
-        icon: "folder",
-        onActivate: () => sftpMinimized.set(false),
-      },
-    ];
+  // AI and SFTP share the right column: opening AI collapses SFTP, while
+  // collapsing either one leaves the right column empty.
+  const toggleAiPanel = () => {
+    if (!ai.panelOpen()) {
+      const tab = currentTab();
+      if (tab && filePanelActive()) patchTab(tab.id, { fileMode: "collapsed" });
+      ai.setPanelOpen(true);
+      relayoutSoon();
+      return;
+    }
+    ai.setPanelOpen(false);
+    relayoutSoon();
   };
+
+  const renderFileWorkspace = (tabId: string, sessionId: string, localVisible: () => boolean) => (
+    <SftpWorkspace
+      tabId={tabId}
+      session={() => resolve(sessionId)}
+      keys={keys}
+      active={() => activeId() === tabId}
+      mode={() => tabs().find((x) => x.id === tabId)?.fileMode ?? "collapsed"}
+      localVisible={localVisible}
+      onToggleLocal={() => {
+        const tab = tabs().find((x) => x.id === tabId);
+        if (tab) {
+          patchTab(tabId, { fileLocalRight: !tab.fileLocalRight });
+          relayoutSoon();
+        }
+      }}
+      onCollapse={() => {
+        patchTab(tabId, { fileMode: "collapsed" as FilePanelMode, shellStarted: true });
+        relayoutSoon();
+      }}
+      onRequestPassword={() => {
+        pendingOpenFile.set(null);
+        passwordPrompt.set({ tabId, sessionId, forSftp: true });
+      }}
+      onStatus={(status) => updateFileStatus(tabId, status)}
+      initialDir={fileDirByTab()[tabId] ?? ""}
+      onDirChange={(dir) => {
+        if (fileDirByTab()[tabId] === dir) return;
+        fileDirByTab.set({ ...fileDirByTab(), [tabId]: dir });
+      }}
+      confirm={askConfirm}
+    />
+  );
+
+  const renderFileWorkspaceForEach = () => (
+    <Each of={fileTabs()} key={(t) => `${t.id}#${t.fileConnectKey}`}>
+      {(t) => {
+        const tabId = untracked(() => t().id);
+        const sessionId = untracked(() => t().sessionId);
+        return renderFileWorkspace(tabId, sessionId, () => {
+          const tab = tabs().find((x) => x.id === tabId);
+          return !!tab && tab.fileLocalRight;
+        });
+      }}
+    </Each>
+  );
 
   return (
     <View
@@ -1102,9 +1375,6 @@ function App() {
         onOpenSettings={() => openSettings()}
         onSync={startQuickSync}
       />
-      <Text testID="debug-tabs" style={{ position: "absolute", top: 0, left: 0, opacity: 0, width: 1, height: 1 }}>
-        {debugTrace + " | " + JSON.stringify(tabs().map((t) => ({ id: t.id, connId: t.connId, ck: t.connectKey, sid: t.sessionId })))}
-      </Text>
       {infoVisible() && notice() ? <NoticeBar text={notice()} onClose={() => infoVisible.set(false)} /> : null}
 
       <View
@@ -1140,6 +1410,7 @@ function App() {
                 onSelect={selectSession}
                 onSelectGroup={selectGroup}
                 onOpenSession={addTab}
+                onOpenFileSession={openFileForSession}
                 onNewSession={openNew}
                 onEditSession={(s) => openEdit(s)}
                 onDuplicateSession={duplicateSession}
@@ -1162,99 +1433,170 @@ function App() {
             flexDirection: "row",
             backgroundColor: C.bgCanvas,
             overflow: "hidden",
+            position: "relative",
           }}
         >
-          {/* 终端列与 AI 面板并排；终端标签栏只属于终端列，不再横跨到 AI 面板上方。 */}
           <View
             style={{
               flexGrow: 1,
-              minHeight: 0,
               minWidth: 0,
+              minHeight: 0,
               flexDirection: "column",
               backgroundColor: C.bgCanvas,
               overflow: "hidden",
             }}
           >
             <TabBar
-              tabs={tabs}
-              activeId={activeId}
-              onMove={moveTab}
-              onActivate={activateTab}
-              onClose={closeTab}
-              onDuplicate={duplicateTab}
-              onCloseOthers={closeOtherTabs}
-              onCloseLeft={closeLeftTabs}
-              onCloseRight={closeRightTabs}
-              onAdd={openNew}
-              onOpenSftp={openSftp}
-              minimizedTabs={minimizedTabs}
-              aiOpen={() => ai.panelOpen()}
-              onToggleAi={() => ai.togglePanel()}
+            tabs={tabs}
+            activeId={activeId}
+            transferText={transferText}
+            onMove={moveTab}
+            onActivate={activateTab}
+            onClose={closeTab}
+            onDuplicate={duplicateTab}
+            onCloseOthers={closeOtherTabs}
+            onCloseLeft={closeLeftTabs}
+            onCloseRight={closeRightTabs}
+            onAdd={openNew}
+            onToggleFile={toggleFilePanel}
+            fileActive={filePanelActive}
+            aiOpen={() => ai.panelOpen()}
+            onToggleAi={toggleAiPanel}
             />
-            <TerminalPane
-              tabs={tabs}
-              activeId={activeId}
-              session={currentSession}
-              resolveSession={(id) => resolve(id)}
-              keys={keys}
-              onActivate={activateTab}
-              onClose={closeTab}
-              onReconnect={requestReconnect}
-              onConnectionChange={onConnectionChange}
-            />
+            <View
+              style={{
+                flexGrow: 1,
+                minWidth: 0,
+                minHeight: 0,
+                flexDirection: "row",
+                backgroundColor: C.bgCanvas,
+                overflow: "hidden",
+              }}
+            >
+          {/* 中间连接工作区与右侧 AI / SFTP 栏并排；两者互斥，
+               每个连接 Tab 拥有独立的终端与文件工作区。 */}
+          <View
+            style={
+              fileDualActive()
+                ? {
+                    flexGrow: 0,
+                    flexBasis: 0,
+                    width: 0,
+                    minHeight: 0,
+                    minWidth: 0,
+                    flexDirection: "column",
+                    overflow: "hidden",
+                  }
+                : {
+                    flexGrow: 1,
+                    minHeight: 0,
+                    minWidth: 0,
+                    flexDirection: "column",
+                    backgroundColor: C.bgCanvas,
+                    overflow: "hidden",
+                  }
+            }
+          >
+            <View
+              testID="workspace-body"
+              style={{
+                flexGrow: 1,
+                minHeight: 0,
+                minWidth: 0,
+                flexDirection: "column",
+                position: "relative",
+                overflow: "hidden",
+              }}
+            >
+              <TerminalPane
+                tabs={tabs}
+                activeId={activeId}
+                session={currentSession}
+                resolveSession={(id) => resolve(id)}
+                keys={keys}
+                onActivate={activateTab}
+                onClose={closeTab}
+                onReconnect={requestReconnect}
+                onConnectionChange={onConnectionChange}
+                hidden={fileDualActive}
+              />
+            </View>
+          </View>
+            </View>
           </View>
           <If when={ai.panelOpen()}>
             {() => (
-              <LiveResizeShell
-                side="right"
-                width={layout.aiWidth()}
-                min={LAYOUT_LIMITS.aiMin}
-                max={LAYOUT_LIMITS.aiMax}
-                gap={M.gap}
-                testID="ai-resizer"
-                accessibilityLabel="调整 AI 面板宽度"
-                gapColor={C.bgCanvas}
-                hoverColor={C.accentLine}
-                activeColor={C.accent}
-                onResizeEnd={(e) => {
-                  layout.setAiWidth(e.value);
+              <View
+                style={{
+                  flexDirection: "row",
+                  height: "100%",
+                  flexShrink: 0,
                 }}
               >
-                <AIPanel ai={ai} />
-              </LiveResizeShell>
+                <LiveResizeShell
+                  side="right"
+                  width={layout.aiWidth()}
+                  min={LAYOUT_LIMITS.aiMin}
+                  max={LAYOUT_LIMITS.aiMax}
+                  gap={M.gap}
+                  testID="ai-resizer"
+                  accessibilityLabel="调整 AI 面板宽度"
+                  gapColor={C.bgCanvas}
+                  hoverColor={C.accentLine}
+                  activeColor={C.accent}
+                  onResizeEnd={(e) => {
+                    layout.setAiWidth(e.value);
+                  }}
+                >
+                  <AIPanel ai={ai} />
+                </LiveResizeShell>
+              </View>
+            )}
+          </If>
+          <If when={filePanelActive()}>
+            {() => (
+              <View
+                style={
+                  fileDualActive()
+                    ? {
+                        position: "absolute",
+                        left: 0,
+                        right: 0,
+                        top: M.tabH,
+                        bottom: 0,
+                        flexDirection: "row",
+                        zIndex: 5,
+                      }
+                    : {
+                        flexDirection: "row",
+                        height: "100%",
+                        flexShrink: 0,
+                      }
+                }
+              >
+                <LiveResizeShell
+                  side="right"
+                  width={layout.aiWidth()}
+                  min={LAYOUT_LIMITS.aiMin}
+                  max={LAYOUT_LIMITS.aiMax}
+                  gap={M.gap}
+                  testID="sftp-resizer"
+                  accessibilityLabel="调整文件面板宽度"
+                  gapColor={C.bgCanvas}
+                  hoverColor={C.accentLine}
+                  activeColor={C.accent}
+                  onResizeEnd={(e) => {
+                    layout.setAiWidth(e.value);
+                  }}
+                  fullWidth={fileDualActive()}
+                >
+                  {renderFileWorkspaceForEach()}
+                </LiveResizeShell>
+              </View>
             )}
           </If>
         </View>
       </View>
-
-      <If when={sftpSessionId()}>
-        {(sid) => {
-          const id = untracked(() => sid());
-          const s = untracked(() => resolve(id));
-          if (!s) return null;
-          // Remount (and reconnect with the new password) when the session's
-          // password changes after a failed or empty-password login.
-          return (
-            <Each of={[`${id}#${s.password}`]} key={(k) => k}>
-              {() => (
-                <SftpWindow
-                  session={() => resolve(id)}
-                  keys={keys}
-                  minimized={sftpMinimized}
-                  onMinimize={() => sftpMinimized.set(true)}
-                  onClose={() => {
-                    sftpMinimized.set(false);
-                    sftpSessionId.set(null);
-                  }}
-                  onRequestPassword={() =>
-                    passwordPrompt.set({ tabId: "", sessionId: id, forSftp: true })
-                  }
-                />
-              )}
-            </Each>
-          );
-        }}
-      </If>
 
       <If when={dialog()}>
         {(d) => {
@@ -1356,7 +1698,10 @@ function App() {
             <PasswordDialog
               endpoint={`${s.username}@${s.host}:${s.port}`}
               onSubmit={submitPassword}
-              onCancel={() => passwordPrompt.set(null)}
+              onCancel={() => {
+                passwordPrompt.set(null);
+                pendingOpenFile.set(null);
+              }}
             />
           );
         }}
@@ -1422,6 +1767,25 @@ function App() {
           />
         )}
       </If>
+
+      <If when={pendingConfirm()}>
+        {(pending) => {
+          const options = untracked(() => pending()?.options);
+          if (!options) return null;
+          return (
+            <ConfirmDialog
+              title={options.title}
+              message={options.message}
+              confirmLabel={options.confirmLabel}
+              danger={options.danger}
+              onConfirm={() => settleConfirm(true)}
+              onCancel={() => settleConfirm(false)}
+            />
+          );
+        }}
+      </If>
+
+      <FileEditorDialog />
 
       <ToastHost />
     </View>

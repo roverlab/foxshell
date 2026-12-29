@@ -4,6 +4,20 @@ version: 0.1.1
 icon:
   png: assets/Icon.png
 
+# NSGo 内置升级：公钥对应仓库 Secrets 中的 NSGO_UPDATES_KEY（私钥只保存在
+# 发布环境）。GitHub 发布流会用最终命名的 Windows 安装包与 macOS DMG 生成
+# 带签名的 nsgo-update.yaml，放在 latest release 的 releases/latest/download/ 下。
+release:
+  github: roverlab/foxshell
+
+updates:
+  key: /mLOWtyQYzllL97fxRCZYkgFMnuEces4tRD56ho6Kjo=
+  feed: https://github.com/roverlab/foxshell/releases/latest/download/nsgo-update.yaml
+  automatic: true
+  automatic_downloads: false
+  interval: 24h
+  legacy_appcasts: false
+
 # macOS and iOS use assets/AppIcon.icon with Xcode 26 or later. macOS also
 # accepts assets/AppIcon.icns; with older Xcode it uses that .icns, then
 # assets/Icon.png. The other targets, and Apple ones without those, use the

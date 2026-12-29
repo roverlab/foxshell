@@ -68,7 +68,16 @@ var (
 	sftpMu       sync.Mutex
 	sftpSessions = map[string]*sftpSession{}
 	sftpSeq      atomic.Uint64
+	// sftpTestDelayMs is only ever set through the test-only binding in
+	// testmock.go so UI tests can observe in-flight background transfers.
+	sftpTestDelayMs atomic.Int64
 )
+
+func sftpTransferTestPause() {
+	if ms := sftpTestDelayMs.Load(); ms > 0 {
+		time.Sleep(time.Duration(ms) * time.Millisecond)
+	}
+}
 
 func lookupSftp(connID string) (*sftpSession, error) {
 	sftpMu.Lock()
@@ -507,6 +516,7 @@ func uploadFile(ctx context.Context, sc *sftp.Client, localPath, remotePath stri
 	if err != nil {
 		return 0, fmt.Errorf("创建远程文件 %s 失败：%v", remotePath, err)
 	}
+	sftpTransferTestPause()
 	n, copyErr := io.Copy(&ctxWriter{ctx: ctx, w: out}, in)
 	closeErr := out.Close()
 	if copyErr != nil {
@@ -616,6 +626,7 @@ func downloadFile(ctx context.Context, sc *sftp.Client, remotePath, localPath st
 	if err != nil {
 		return 0, fmt.Errorf("创建本地文件 %s 失败：%v", localPath, err)
 	}
+	sftpTransferTestPause()
 	n, copyErr := io.Copy(&ctxWriter{ctx: ctx, w: out}, in)
 	closeErr := out.Close()
 	if copyErr != nil {

@@ -817,6 +817,15 @@ function AIPanelOpen(props: { ai: AIController }) {
             radius={R.md}
             onPress={createConversation}
           />
+          <UiIconButton
+            testID="ai-panel-close"
+            label="收起 AI 助手"
+            icon="panel-right-close"
+            size={M.toolbarControlH}
+            iconSize={14}
+            radius={R.md}
+            onPress={() => ai.setPanelOpen(false)}
+          />
         </View>
 
         {sessionsOpen() ? (
