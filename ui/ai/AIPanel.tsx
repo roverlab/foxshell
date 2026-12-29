@@ -67,6 +67,21 @@ const AI_STARTERS = [
   },
 ] as const;
 
+/**
+ * Distance from the AI panel's bottom edge to the model picker's bottom edge.
+ * The picker opens 6px above the model trigger, mirroring the reference
+ * prototype's anchored `.mpop`: it clears the trigger, not the whole composer.
+ * The trigger stays on the composer's bottom control row while the textarea
+ * grows upward, so this offset is independent of composerHeight.
+ *
+ * Panel bottom -> status bar (M.statusH) -> composer outer bottom padding
+ * (12) -> card bottom border (1) + inner padding (9) -> the 2px centering
+ * difference between the 32px send button and the 28px row controls ->
+ * trigger height (M.toolbarControlH) -> 6px gap above the trigger.
+ */
+const MODEL_PICKER_BOTTOM =
+  M.statusH + 12 + 1 + 9 + (32 - M.toolbarControlH) / 2 + M.toolbarControlH + 6;
+
 function ConversationRow(props: {
   item: () => AIConversation;
   position: () => number;
@@ -1373,9 +1388,9 @@ function AIPanelOpen(props: { ai: AIController }) {
           style={{
             position: "absolute",
             right: 48,
-            // Clears the whole composer (input, mode row and its padding) so
-            // the menu never covers the placeholder or what the user typed.
-            bottom: composerHeight() + 110,
+            // Anchored above the model trigger itself, like the prototype's
+            // .mpop; the menu may overlap the textarea, as a dropdown should.
+            bottom: MODEL_PICKER_BOTTOM,
             width: 210,
             zIndex: 120,
             backgroundColor: C.bgOverlay,

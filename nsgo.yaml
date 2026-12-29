@@ -34,4 +34,6 @@ build:
 # runs its *.test.tsx in nsgo test.
 plugins:
   github.com/nsgo-dev/nsgo-tsx/cmd/nsgo-tsx:
+    # Tooling (check/types) reads this root setting; the runtime bundler
+    # resolves the same theme through the adjacent ui/nsgo.yaml.
     theme: ui/nsgo-theme.yaml
