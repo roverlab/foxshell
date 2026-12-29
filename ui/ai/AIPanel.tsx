@@ -1,21 +1,24 @@
 // 右侧 AI 助手面板，采用 shadcn/ui 的紧凑聊天布局：
 // 40px 头部（AI 助手 / 历史按钮 / 新建 +），消息区或空状态，
-// 输入区（完全访问 + 模型 + 发送），以及 30px 底部统计栏（轮次 / Token / 上下文）；
+// 输入区（执行模式 + 模型 + 发送），以及 30px 底部统计栏（轮次 / Token / 上下文）；
 // 历史浮层可按对话名称搜索并切换/删除对话。底部不显示「AI 正在生成回复…」等状态文字；
 // 当前对话还没有消息时统计栏只保留空白占位。
 import { Clipboard, effect, signal, Scroll, Text, View } from "nsgo";
 import type { YNode } from "nsgo";
 import { Input } from "nsgo/base";
+import { Select } from "nsgo/ui";
 import { aiPause } from "xshell";
 import { C, EASE, FIELD_H, FS, FONT_MONO, FONT_UI, M, motion, R, scrollTheme, shadowMenu, shadowXs } from "../theme";
 import { Icon } from "../icons";
-import { EmptyHeading, enterStyle, FieldBox, fieldFocusStyle, INPUT_TEXT, SectionLabel, StatusBar, StatusField, StatusText, Switch, UiButton, UiIconButton, WorkspaceBar, WorkspaceTitle } from "../ui";
+import { EmptyHeading, enterStyle, FieldBox, fieldFocusStyle, INPUT_TEXT, SectionLabel, StatusBar, StatusField, StatusText, UiButton, UiIconButton, WorkspaceBar, WorkspaceTitle } from "../ui";
 import { toast } from "../toast";
 import { uiKey } from "../data";
 import { AIEntryView, SuggestionCard, UsageRing } from "./entries";
 import {
+  AI_EXECUTION_MODES,
   CONTEXT_WINDOW,
   fmtTok,
+  normalizeExecutionMode,
   providerLabel,
   resolveChatSelection,
   type AIConversation,
@@ -532,7 +535,6 @@ function AIPanelOpen(props: { ai: AIController }) {
   const popHover = signal<StatsPopoverKind | null>(null);
   const popPinned = signal<StatsPopoverKind | null>(null);
   const hoverPicker = signal(false);
-  const hoverFull = signal(false);
   const hoverSend = signal(false);
   const composerHeight = signal(44);
   const popActive = () => popHover() ?? popPinned();
@@ -1151,7 +1153,7 @@ function AIPanelOpen(props: { ai: AIController }) {
         </View>
       )}
 
-      {/* 输入区：完全访问 + 模型 + 发送（shadcn 卡片式输入框与幽灵切换按钮） */}
+      {/* 输入区：执行模式 + 模型 + 发送（shadcn 卡片式输入框） */}
       <View style={{ paddingLeft: 12, paddingRight: 12, paddingTop: 8, paddingBottom: 12, flexShrink: 0 }}>
         <View
           style={{
@@ -1195,34 +1197,18 @@ function AIPanelOpen(props: { ai: AIController }) {
             />
           </View>
           <View style={{ marginTop: 5, flexDirection: "row", alignItems: "center", gap: 7 }}>
-            <View
-              testID="ai-full-access"
-              accessibilityLabel="切换完全访问模式"
-              onPress={ai.toggleFullAccess}
-              onMouseEnter={() => hoverFull.set(true)}
-              onMouseLeave={() => hoverFull.set(false)}
-              style={{
-                height: M.toolbarControlH,
-                paddingLeft: 8,
-                paddingRight: 6,
-                borderRadius: R.control,
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 7,
-                backgroundColor: ai.fullAccess() ? C.bgSelected : hoverFull() ? C.bgHoverStrong : "transparent",
-                borderWidth: 0,
-                cursor: "pointer",
-                transitionProperty: "background-color",
-                transitionDuration: motion(),
-                transitionTimingFunction: EASE,
-                flexShrink: 0,
-              }}
-            >
-              <Text style={{ fontFamily: FONT_UI, fontSize: FS.sm, fontWeight: 500, lineHeight: 16, color: ai.fullAccess() || hoverFull() ? C.text : C.textMuted }}>
-                完全访问
-              </Text>
-              <Switch compact on={ai.fullAccess} onToggle={ai.toggleFullAccess} label="完全访问模式" />
-            </View>
+            <Select
+              testID="ai-execution-mode"
+              accessibilityLabel="当前对话执行模式"
+              options={AI_EXECUTION_MODES.map((m) => ({
+                value: m.value,
+                label: m.label,
+                testID: `ai-execution-mode-option-${m.value}`,
+              }))}
+              value={ai.executionMode()}
+              onChange={({ value }) => ai.setExecutionMode(normalizeExecutionMode(value))}
+              style={{ height: M.toolbarControlH, width: 104, flexShrink: 0 }}
+            />
             <View style={{ flexGrow: 1, minWidth: 4 }} />
             <View
               testID="ai-model-picker-btn"

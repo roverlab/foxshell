@@ -47,6 +47,13 @@ type AIProvider struct {
 // one conversation turn.
 const DefaultAIMaxSteps = 20
 
+const (
+	// DefaultAICommandTimeoutSeconds is the default per-command execution timeout.
+	DefaultAICommandTimeoutSeconds = 60
+	// MaxAICommandTimeoutSeconds is the upper bound accepted from settings.
+	MaxAICommandTimeoutSeconds = 3600
+)
+
 // AIConfig is the locally persisted AI configuration: the configured
 // providers plus the provider/model chosen for chatting in the AI panel, and
 // the command execution / safety settings.
@@ -56,15 +63,31 @@ type AIConfig struct {
 	ChatModel    string       `json:"chatModel"`
 	// MaxSteps limits consecutive tool-call rounds in one turn.
 	MaxSteps int `json:"maxSteps"`
-	// DevNullRedirectHazard treats /dev/null redirects as hazards when true;
-	// by default (false) they are stripped before risk analysis.
-	DevNullRedirectHazard bool `json:"devNullRedirectHazard"`
+	// CommandTimeoutSeconds limits how long one shell command may run.
+	CommandTimeoutSeconds int `json:"commandTimeoutSeconds"`
 	// Blacklist lists command names (or path.Match patterns) that always
 	// require manual confirmation. Empty means no blacklist entries.
 	Blacklist []string `json:"blacklist"`
-	// GlobalSecurityAccess enables global secure command access for newly
-	// created conversations only; existing conversations keep their snapshot.
-	GlobalSecurityAccess bool `json:"globalSecurityAccess"`
+	// ExecutionMode is the default execution mode for new conversations:
+	// "ask" (confirm every command), "auto" (local risk rules) or "full".
+	ExecutionMode string `json:"executionMode"`
+}
+
+const (
+	AIExecutionModeAsk  = "ask"
+	AIExecutionModeAuto = "auto"
+	AIExecutionModeFull = "full"
+)
+
+func normalizeAIExecutionMode(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case AIExecutionModeAsk:
+		return AIExecutionModeAsk
+	case AIExecutionModeFull:
+		return AIExecutionModeFull
+	default:
+		return AIExecutionModeAuto
+	}
 }
 
 // AIShellEnv describes the shell environment the assistant is attached to.
@@ -244,14 +267,21 @@ func normalizeAIConfig(cfg AIConfig) AIConfig {
 	} else {
 		blacklist = normalizeBlacklist(blacklist)
 	}
+	commandTimeoutSeconds := cfg.CommandTimeoutSeconds
+	if commandTimeoutSeconds <= 0 {
+		commandTimeoutSeconds = DefaultAICommandTimeoutSeconds
+	}
+	if commandTimeoutSeconds > MaxAICommandTimeoutSeconds {
+		commandTimeoutSeconds = MaxAICommandTimeoutSeconds
+	}
 	return AIConfig{
 		Providers:             providers,
 		ChatProvider:          chatProvider,
 		ChatModel:             chatModel,
 		MaxSteps:              maxSteps,
-		DevNullRedirectHazard: cfg.DevNullRedirectHazard,
+		CommandTimeoutSeconds: commandTimeoutSeconds,
 		Blacklist:             blacklist,
-		GlobalSecurityAccess:  cfg.GlobalSecurityAccess,
+		ExecutionMode:         normalizeAIExecutionMode(cfg.ExecutionMode),
 	}
 }
 
@@ -1027,6 +1057,9 @@ func registerAIShell(key string, conn *sshConn, host string, port int, username 
 	if key == "" || conn == nil {
 		return nil
 	}
+	// A reconnect replaces the tab's shell; old confirmation grants must not
+	// carry over to the new host or directory.
+	invalidateAITabConfirmGrants(key)
 	h := &aiShellHandle{conn: conn, host: strings.TrimSpace(host), port: port, username: strings.TrimSpace(username)}
 	conn.SetOutputHook(h.feedOutput)
 	aiShellsMu.Lock()
@@ -1045,6 +1078,7 @@ func unregisterAIShell(key string, h *aiShellHandle) {
 	aiShellsMu.Lock()
 	if aiShells[key] == h {
 		delete(aiShells, key)
+		invalidateAITabConfirmGrants(key)
 		if h.conn != nil {
 			h.conn.SetOutputHook(nil)
 		}
@@ -1346,7 +1380,7 @@ func (h *aiShellHandle) runInShellLocked(ctx context.Context, command string) (a
 		h.capMu.Unlock()
 	}()
 
-	parser := &aiPtyParser{begin: []byte(beginMarker), end: []byte(endMarker), limit: 128 << 10}
+	parser := &aiPtyParser{begin: []byte(beginMarker), end: []byte(endMarker), limit: aiCommandOutputLimit}
 
 	cmd := strings.TrimRight(command, "\r\n")
 	displayCmd := cmd
@@ -1501,48 +1535,169 @@ func aiStopCommand(execID string) {
 	}
 }
 
-// aiExecCommand runs one command in the SSH terminal shell associated with
-// tabID. High-risk commands are refused here as well unless confirmed is
-// true, so no UI bug can bypass the confirmation requirement.
-func aiExecCommand(ctx context.Context, execID, tabID, command string, confirmed bool) (AIExecResult, error) {
+// AICommandPreparation is returned before a command is shown to the user.
+// ConfirmationToken is present only when the command requires confirmation;
+// it is bound to the exact command, conversation, tab and probed environment.
+type AICommandPreparation struct {
+	Risk              AICommandRisk
+	ConfirmationToken string
+	Host              string
+	Cwd               string
+	Error             string
+}
+
+// aiPrepareCommand classifies a command and issues a one-time confirmation
+// token. Blocked commands never receive a token and therefore cannot be
+// executed by confirming them.
+func aiPrepareCommand(ctx context.Context, tabID, conversationID, command, executionMode string) AICommandPreparation {
 	cmd := strings.TrimSpace(command)
+	tabID = strings.TrimSpace(tabID)
+	conversationID = strings.TrimSpace(conversationID)
+	mode := normalizeAIExecutionMode(executionMode)
+	prep := AICommandPreparation{Risk: AICommandRisk{Level: "full_access"}}
 	if cmd == "" {
-		return AIExecResult{}, errors.New("命令不能为空。")
+		prep.Error = "命令不能为空。"
+		return prep
+	}
+	if mode == AIExecutionModeFull {
+		return prep
 	}
 	risk := classifyCommandRiskWith(cmd, currentAIRiskOptions())
-	if risk.RequiresConfirm && !confirmed {
-		return AIExecResult{}, errors.New("该命令被判定为高风险，必须经用户确认后才能执行。")
+	if risk.Blocked {
+		prep.Risk = risk
+		return prep
+	}
+	if mode == AIExecutionModeAsk {
+		risk.Level = "confirm"
+		risk.RequiresConfirm = true
+		risk.Reasons = append([]string{"当前为手动确认模式：每条命令执行前都需要用户确认"}, risk.Reasons...)
+	}
+	prep.Risk = risk
+	h := lookupAIShell(tabID)
+	if h == nil {
+		prep.Error = "当前会话尚未连接，无法执行命令。"
+		return prep
+	}
+	h.mu.Lock()
+	err := h.ensureProbedLocked(ctx)
+	host, port, username, cwd := h.host, h.port, h.username, h.cwd
+	h.mu.Unlock()
+	if err != nil {
+		prep.Error = err.Error()
+		return prep
+	}
+	prep.Host = host
+	prep.Cwd = cwd
+	if risk.RequiresConfirm {
+		token, err := issueAIConfirmGrant(tabID, conversationID, cmd, host, port, username, cwd)
+		if err != nil {
+			prep.Error = err.Error()
+			return prep
+		}
+		prep.ConfirmationToken = token
+	}
+	return prep
+}
+
+// aiRevokeCommandConfirmation drops a pending confirmation token when the
+// user cancels or the request is abandoned.
+func aiRevokeCommandConfirmation(token string) {
+	revokeAIConfirmGrant(token)
+}
+
+// aiExecCommand runs one command in the SSH terminal shell associated with
+// tabID. executionMode is "ask" (confirm every command), "auto" (local risk
+// rules) or "full" (complete access; risk classification and confirmation are
+// skipped). Confirmed commands must supply a valid one-time token.
+func aiExecCommand(ctx context.Context, execID, tabID, conversationID, command, confirmationToken, executionMode string) (res AIExecResult, err error) {
+	cmd := strings.TrimSpace(command)
+	tabID = strings.TrimSpace(tabID)
+	conversationID = strings.TrimSpace(conversationID)
+	mode := normalizeAIExecutionMode(executionMode)
+	fullAccess := mode == AIExecutionModeFull
+	res = AIExecResult{Command: cmd, ExitCode: -1}
+	audit := AICommandAudit{
+		Time:           time.Now().UTC().Format(time.RFC3339Nano),
+		TabID:          tabID,
+		ConversationID: conversationID,
+		Command:        redactSensitiveOutput(cmd),
+		FullAccess:     fullAccess,
+		ExecutionMode:  mode,
+		RiskLevel:      "full_access",
+	}
+	risk := AICommandRisk{Level: "full_access"}
+	requiresConfirm := false
+	if !fullAccess {
+		risk = classifyCommandRiskWith(cmd, currentAIRiskOptions())
+		audit.RiskLevel = risk.Level
+		requiresConfirm = risk.RequiresConfirm || mode == AIExecutionModeAsk
+	}
+	defer func() {
+		audit.ExitCode = res.ExitCode
+		audit.Stopped = res.Stopped
+		if err != nil {
+			audit.Error = redactSensitiveOutput(err.Error())
+		}
+		appendAICommandAudit(audit)
+	}()
+	if cmd == "" {
+		return res, errors.New("命令不能为空。")
+	}
+	if !fullAccess {
+		if risk.Blocked {
+			return res, errors.New("该命令属于高危操作，已被安全策略禁止执行。")
+		}
+		if requiresConfirm && strings.TrimSpace(confirmationToken) == "" {
+			return res, errors.New("该命令必须经用户确认后才能执行。")
+		}
 	}
 	h := lookupAIShell(tabID)
 	if h == nil {
-		return AIExecResult{}, errors.New("当前会话尚未连接，无法执行命令。")
+		return res, errors.New("当前会话尚未连接，无法执行命令。")
 	}
-	ctx, cancel := context.WithCancel(ctx)
+	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	registerAIExec(execID, cancel)
 	defer unregisterAIExec(execID)
 
-	res := AIExecResult{Command: cmd, ExitCode: -1}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if err := h.ensureProbedLocked(ctx); err != nil {
+	if err := h.ensureProbedLocked(runCtx); err != nil {
 		return res, err
 	}
-	if ctx.Err() != nil {
+	if runCtx.Err() != nil {
 		res.Stopped = true
 		res.Cwd = h.cwd
 		return res, nil
 	}
-	raw, err := h.runInShellLocked(ctx, cmd)
+	if !fullAccess && requiresConfirm {
+		if err := consumeAIConfirmGrant(confirmationToken, tabID, conversationID, cmd, h.host, h.port, h.username, h.cwd); err != nil {
+			return res, err
+		}
+		audit.Confirmed = true
+	}
+	timeout := currentAICommandTimeout()
+	execCtx, cancelTimeout := context.WithTimeout(runCtx, timeout)
+	defer cancelTimeout()
+	raw, runErr := h.runInShellLocked(execCtx, cmd)
 	res.Cwd = h.cwd
-	if err != nil {
-		if ctx.Err() != nil {
+	if errors.Is(execCtx.Err(), context.DeadlineExceeded) {
+		if raw.Cwd != "" {
+			res.Cwd = raw.Cwd
+		}
+		res.Output = redactSensitiveOutput(raw.Output)
+		res.Stopped = false
+		res.ExitCode = -1
+		return res, fmt.Errorf("命令执行超时（%s），已停止。", formatAICommandTimeout(timeout))
+	}
+	if runErr != nil {
+		if runCtx.Err() != nil {
 			res.Stopped = true
 			return res, nil
 		}
-		return res, err
+		return res, runErr
 	}
-	res.Output = raw.Output
+	res.Output = redactSensitiveOutput(raw.Output)
 	res.Cwd = raw.Cwd
 	if raw.Stopped {
 		res.Stopped = true
@@ -1560,7 +1715,7 @@ func currentAIRiskOptions() AICommandRiskOptions {
 	if err != nil {
 		return defaultCommandRiskOptions()
 	}
-	return AICommandRiskOptions{Blacklist: cfg.Blacklist, DevNullRedirectHazard: cfg.DevNullRedirectHazard}
+	return AICommandRiskOptions{Blacklist: cfg.Blacklist}
 }
 
 // aiClassifyCommand exposes the risk classifier to the UI before execution.
@@ -1576,19 +1731,22 @@ func aiDefaultBlacklist() []string {
 
 func init() {
 	tsx.RegisterFunctions("xshell", map[string]any{
-		"loadAIConfig":       loadAIConfig,
-		"saveAIConfig":       saveAIConfig,
-		"aiProbeModels":      aiProbeModels,
-		"aiTestConnection":   aiTestConnection,
-		"aiChatStream":       aiChatStream,
-		"aiNewAgentSession":  aiNewAgentSession,
-		"aiCancelChat":       aiCancelChat,
-		"aiPause":            aiPause,
-		"aiGetEnv":           aiGetEnv,
-		"aiExecCommand":      aiExecCommand,
-		"aiStopCommand":      aiStopCommand,
-		"aiClassifyCommand":  aiClassifyCommand,
-		"aiDefaultBlacklist": aiDefaultBlacklist,
-		"sshLatency":         sshLatency,
+		"loadAIConfig":                loadAIConfig,
+		"saveAIConfig":                saveAIConfig,
+		"aiProbeModels":               aiProbeModels,
+		"aiTestConnection":            aiTestConnection,
+		"aiChatStream":                aiChatStream,
+		"aiNewAgentSession":           aiNewAgentSession,
+		"aiCancelChat":                aiCancelChat,
+		"aiPause":                     aiPause,
+		"aiGetEnv":                    aiGetEnv,
+		"aiPrepareCommand":            aiPrepareCommand,
+		"aiExecCommand":               aiExecCommand,
+		"aiRevokeCommandConfirmation": aiRevokeCommandConfirmation,
+		"aiStopCommand":               aiStopCommand,
+		"aiClassifyCommand":           aiClassifyCommand,
+		"aiDefaultBlacklist":          aiDefaultBlacklist,
+		"aiCommandAuditLog":           aiCommandAuditLog,
+		"sshLatency":                  sshLatency,
 	})
 }

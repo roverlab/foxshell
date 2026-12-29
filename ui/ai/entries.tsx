@@ -206,6 +206,20 @@ function AICommandView(props: { entry: () => AICommandEntry; onToggle: () => voi
         >
           {reasonText()}
         </Text>
+        {e().host || e().cwd ? (
+          <Text
+            testID="ai-cmd-context"
+            style={{
+              marginBottom: 8,
+              fontFamily: FONT_MONO,
+              fontSize: 11,
+              lineHeight: 16,
+              color: rejected ? C.textMuted : C.textSecondary,
+            }}
+          >
+            {[e().host ? `主机：${e().host}` : "", e().cwd ? `目录：${e().cwd}` : ""].filter(Boolean).join("  ·  ")}
+          </Text>
+        ) : null}
         <View
           style={{
             marginBottom: rejected ? 0 : 10,

@@ -28,16 +28,48 @@ export interface AIProviderData {
   models: AIModelData[];
 }
 
+export type AIExecutionMode = "ask" | "auto" | "full";
+
+export interface AIExecutionModeOption {
+  value: AIExecutionMode;
+  label: string;
+  english: string;
+  description: string;
+}
+
+export const AI_EXECUTION_MODES: AIExecutionModeOption[] = [
+  {
+    value: "ask",
+    label: "手动确认",
+    english: "Ask for Approval",
+    description: "每条命令执行前等待用户确认执行。",
+  },
+  {
+    value: "auto",
+    label: "自动确认",
+    english: "Auto Approve",
+    description: "默认模式：未开启完全访问时，按本地风险规则自动执行安全命令，风险命令需确认或禁止。",
+  },
+  {
+    value: "full",
+    label: "完全访问",
+    english: "Full Access",
+    description: "AI 拥有完整 Shell 执行权限，不受普通安全限制。",
+  },
+];
+
+export function normalizeExecutionMode(raw: unknown): AIExecutionMode {
+  return raw === "ask" || raw === "full" ? raw : "auto";
+}
+
 export interface AIConfigData {
   providers: AIProviderData[];
   chatProvider: string;
   chatModel: string;
   maxSteps: number;
-  devNullRedirectHazard: boolean;
+  commandTimeoutSeconds: number;
   blacklist: string[];
-  globalSecurityAccess: boolean;
-  /** Frozen security access for one conversation; empty for legacy chats. */
-  securityAccess?: boolean;
+  executionMode: AIExecutionMode;
 }
 
 export interface AIToolCallData {
@@ -83,6 +115,9 @@ export interface AICommandEntry {
   id: string;
   kind: "command";
   command: string;
+  /** Confirmed target context shown alongside the command. */
+  host?: string;
+  cwd?: string;
   status: "awaiting" | "running" | "done" | "failed" | "denied" | "stopped";
   riskReasons: string[];
   output: string;
@@ -151,8 +186,8 @@ export interface AIConversation {
    *  current last-selected default" (e.g. a fresh chat before first config). */
   chatProvider: string;
   chatModel: string;
-  /** Frozen security access for this conversation; set when created. */
-  securityAccess?: boolean;
+  /** Execution mode snapshot for this conversation; undefined falls back to config. */
+  executionMode?: AIExecutionMode;
   /** OpenCode Agent session UUID: stable for every request in this conversation. */
   agentSessionId: string;
   /** Frozen security access state; undefined for older conversations. */
@@ -188,13 +223,15 @@ export interface AIConfirmRequest {
   entryId: string;
   command: string;
   reasons: string[];
+  host?: string;
+  cwd?: string;
 }
 
 export interface AIController {
   config: () => AIConfigData;
   configError: () => string;
-  fullAccess: () => boolean;
-  toggleFullAccess: () => void;
+  executionMode: () => AIExecutionMode;
+  setExecutionMode: (mode: AIExecutionMode) => void;
   panelOpen: () => boolean;
   configOpen: () => boolean;
   confirm: () => AIConfirmRequest | null;
@@ -261,7 +298,7 @@ export function normalizeEnv(raw: unknown): AIShellEnvData {
 }
 
 export function emptyConfig(): AIConfigData {
-  return { providers: [], chatProvider: "", chatModel: "", maxSteps: 20, devNullRedirectHazard: false, blacklist: [], globalSecurityAccess: false };
+  return { providers: [], chatProvider: "", chatModel: "", maxSteps: 20, commandTimeoutSeconds: 60, blacklist: [], executionMode: "auto" };
 }
 
 export function normalizeBlacklistEntries(raw: unknown): string[] {
@@ -342,14 +379,17 @@ export function normalizeConfig(raw: unknown): AIConfigData {
   const chat = normalizeChatSelection(providers, String(r.chatProvider ?? ""), String(r.chatModel ?? ""));
   const rawSteps = Number(r.maxSteps ?? 20);
   const maxSteps = Number.isFinite(rawSteps) && rawSteps >= 1 ? Math.min(1000, Math.round(rawSteps)) : 20;
+  const rawTimeout = Number(r.commandTimeoutSeconds ?? 60);
+  const commandTimeoutSeconds =
+    Number.isFinite(rawTimeout) && rawTimeout >= 1 ? Math.min(3600, Math.round(rawTimeout)) : 60;
   return {
     providers,
     chatProvider: chat.providerId,
     chatModel: chat.model,
     maxSteps,
-    devNullRedirectHazard: !!r.devNullRedirectHazard,
+    commandTimeoutSeconds,
     blacklist: normalizeBlacklistEntries(r.blacklist),
-    globalSecurityAccess: !!r.globalSecurityAccess,
+    executionMode: normalizeExecutionMode(r.executionMode),
   };
 }
 
@@ -510,7 +550,7 @@ export interface StoredConversation {
   chatProvider: string;
   chatModel: string;
   agentSessionId: string;
-  securityAccess?: boolean;
+  executionMode?: AIExecutionMode;
   messages: AIChatMessageData[];
   createdAt: number;
   updatedAt: number;
@@ -601,6 +641,8 @@ export function restoreEntries(raw: unknown): AIEntry[] {
         id,
         kind: "command",
         command: String(e.command ?? ""),
+        host: String(e.host ?? ""),
+        cwd: String(e.cwd ?? ""),
         status: status as AICommandEntry["status"],
         riskReasons: reasons,
         output,
@@ -652,7 +694,10 @@ export function restoreStore(raw: string): Record<string, StoredConversation[]> 
         chatProvider: typeof c.chatProvider === "string" ? c.chatProvider.trim() : "",
         chatModel: typeof c.chatModel === "string" ? c.chatModel.trim() : "",
         agentSessionId: String(c.agentSessionId ?? ""),
-        securityAccess: typeof c.securityAccess === "boolean" ? c.securityAccess : undefined,
+        executionMode:
+          c.executionMode === "ask" || c.executionMode === "auto" || c.executionMode === "full"
+            ? c.executionMode
+            : undefined,
         messages: normalizeMessages(c.messages),
         createdAt: num(c.createdAt, Date.now()),
         updatedAt: num(c.updatedAt, Date.now()),
@@ -715,7 +760,7 @@ export interface StoredConversationWindow {
   chatProvider: string;
   chatModel: string;
   agentSessionId: string;
-  securityAccess?: boolean;
+  executionMode?: AIExecutionMode;
   createdAt: number;
   updatedAt: number;
   start: number;
@@ -753,7 +798,10 @@ export function loadStoredConversationWindow(
         chatProvider: typeof r.chatProvider === "string" ? r.chatProvider.trim() : "",
         chatModel: typeof r.chatModel === "string" ? r.chatModel.trim() : "",
   agentSessionId: String(r.agentSessionId ?? ""),
-  securityAccess: typeof r.securityAccess === "boolean" ? r.securityAccess : undefined,
+  executionMode:
+    r.executionMode === "ask" || r.executionMode === "auto" || r.executionMode === "full"
+      ? r.executionMode
+      : undefined,
         createdAt: num(r.createdAt, Date.now()),
         updatedAt: num(r.updatedAt, Date.now()),
         start: Math.max(0, Math.floor(num(r.start, 0))),
@@ -790,7 +838,7 @@ export interface AIConversationUpdate {
   chatProvider?: string;
   chatModel?: string;
   agentSessionId?: string;
-  securityAccess?: boolean;
+  executionMode?: AIExecutionMode;
   createdAt?: number;
   updatedAt?: number;
   entryStart?: number;
@@ -822,7 +870,7 @@ export function persistConversationUpdate(sid: string, cid: string, patch: AICon
   if (patch.chatProvider !== undefined) payload.chatProvider = patch.chatProvider;
   if (patch.chatModel !== undefined) payload.chatModel = patch.chatModel;
   if (patch.agentSessionId !== undefined) payload.agentSessionId = patch.agentSessionId;
-  if (patch.securityAccess !== undefined) payload.securityAccess = patch.securityAccess;
+  if (patch.executionMode !== undefined) payload.executionMode = patch.executionMode;
   if (patch.createdAt !== undefined) payload.createdAt = patch.createdAt;
   if (patch.updatedAt !== undefined) payload.updatedAt = patch.updatedAt;
   if (patch.entryStart !== undefined) payload.entryStart = patch.entryStart;

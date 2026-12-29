@@ -4,7 +4,7 @@
 // AI providers, Sync and Security pages.
 import { signal, Scroll, Text, View } from "nsgo";
 import { Input } from "nsgo/base";
-import { Checkbox } from "nsgo/ui";
+import { Checkbox, Select } from "nsgo/ui";
 import { aiDefaultBlacklist, aiProbeModels, aiTestConnection } from "xshell";
 import { C, EASE, FIELD_H, FS, FONT_MONO, FONT_UI, motion, R, shadowSm, shadowXs } from "../theme";
 import { Icon, type IconName } from "../icons";
@@ -23,10 +23,13 @@ import { uiKey } from "../data";
 import {
   emptyProvider,
   errText,
+  AI_EXECUTION_MODES,
+  normalizeExecutionMode,
   nextProviderId,
   normalizeBlacklistEntries,
   providerLabel,
   type AIConfigData,
+  type AIExecutionMode,
   type AIModelData,
   type AIProviderData,
 } from "../ai/model";
@@ -201,9 +204,10 @@ export function SettingsDialog(props: {
   const providers = signal<AIProviderData[]>(startProviders);
   const activeId = signal(startProviders[0].id);
   const maxStepsInput = signal(String(props.initial.maxSteps > 0 ? props.initial.maxSteps : 20));
-  const ignoreDevNull = signal(!props.initial.devNullRedirectHazard);
+  const commandTimeoutInput = signal(String(props.initial.commandTimeoutSeconds > 0 ? props.initial.commandTimeoutSeconds : 60));
   const blacklist = signal<string[]>(normalizeBlacklistEntries(props.initial.blacklist));
-  const globalSecurityAccess = signal(!!props.initial.globalSecurityAccess);
+  const executionMode = signal<AIExecutionMode>(normalizeExecutionMode(props.initial.executionMode));
+  const executionModeOption = () => AI_EXECUTION_MODES.find((m) => m.value === executionMode()) ?? AI_EXECUTION_MODES[1];
   const blacklistInput = signal("");
   const execError = signal("");
   const manualInput = signal("");
@@ -463,6 +467,13 @@ export function SettingsDialog(props: {
       execError.set("最大自动执行步数必须是 1 到 1000 之间的整数。");
       return;
     }
+    const timeoutText = commandTimeoutInput().trim();
+    const timeout = Number(timeoutText);
+    if (!/^\d+$/.test(timeoutText) || !Number.isFinite(timeout) || timeout < 1 || timeout > 3600) {
+      tab.set("exec");
+      execError.set("命令执行超时必须是 1 到 3600 之间的整数。");
+      return;
+    }
     execError.set("");
     props.onSave({
       providers: providers().map((p) => ({
@@ -475,9 +486,9 @@ export function SettingsDialog(props: {
       chatProvider: props.initial.chatProvider,
       chatModel: props.initial.chatModel,
       maxSteps: Math.round(steps),
-      devNullRedirectHazard: !ignoreDevNull(),
+      commandTimeoutSeconds: Math.round(timeout),
       blacklist: normalizeBlacklistEntries(blacklist()),
-      globalSecurityAccess: globalSecurityAccess(),
+      executionMode: executionMode(),
     });
   };
 
@@ -1061,30 +1072,84 @@ export function SettingsDialog(props: {
                       ) : null}
                     </View>
 
-                    {/* dev/null risk */}
+                    {/* command timeout */}
                     <View style={{ paddingLeft: 20, paddingRight: 20, paddingTop: 16, paddingBottom: 16, marginBottom: 12, backgroundColor: C.bgCard, borderWidth: 1, borderColor: C.border, borderRadius: R.xl, boxShadow: shadowSm(), flexDirection: "row", alignItems: "flex-start", justifyContent: "space-between", gap: 18 }}>
                       <View style={{ flexGrow: 1, minWidth: 0, flexDirection: "column" }}>
                         <Text style={{ fontFamily: FONT_UI, fontSize: 13, fontWeight: 600, lineHeight: 18, color: C.text }}>
-                          全局安全访问
+                          命令执行超时
                         </Text>
-                        <Text style={{ marginTop: 2, fontFamily: FONT_UI, fontSize: 12, lineHeight: 18, color: C.textMuted, maxWidth: 400 }}>
-                          开启后新建的 AI 对话默认拥有全局安全访问权限，不再逐条确认命令；修改只影响新建的对话，已有对话仍沿用创建时的设置。
+                        <Text style={{ marginTop: 2, fontFamily: FONT_UI, fontSize: 12, lineHeight: 18, color: C.textMuted, maxWidth: 380 }}>
+                          AI 单条命令的最长执行时间，默认 60 秒。超时后会自动停止当前命令。
                         </Text>
                       </View>
-                      <Switch testID="ai-global-security-access" on={() => globalSecurityAccess()} onToggle={() => globalSecurityAccess.set(!globalSecurityAccess())} />
+                      <View
+                        style={{
+                          flexDirection: "row",
+                          alignItems: "center",
+                          flexShrink: 0,
+                          borderWidth: 1,
+                          borderColor: C.border,
+                          borderRadius: R.lg,
+                          backgroundColor: C.bgInput,
+                          overflow: "hidden",
+                        }}
+                      >
+                        <Input
+                          testID="ai-command-timeout"
+                          value={commandTimeoutInput()}
+                          onChange={(e) => {
+                            commandTimeoutInput.set(e.value);
+                            execError.set("");
+                          }}
+                          onSubmit={() => save()}
+                          style={{
+                            width: 64,
+                            height: 30,
+                            paddingLeft: 0,
+                            paddingRight: 0,
+                            textAlign: "center",
+                            fontFamily: FONT_MONO,
+                            fontSize: 12,
+                            lineHeight: 18,
+                            color: C.text,
+                            backgroundColor: "transparent",
+                            borderWidth: 0,
+                            outlineWidth: 0,
+                          }}
+                        />
+                        <Text style={{ paddingRight: 10, fontFamily: FONT_UI, fontSize: 12, color: C.textMuted }}>
+                          秒
+                        </Text>
+                      </View>
                     </View>
 
-                    {/* dev/null risk */}
-                    <View style={{ paddingLeft: 20, paddingRight: 20, paddingTop: 16, paddingBottom: 16, marginBottom: 12, backgroundColor: C.bgCard, borderWidth: 1, borderColor: C.border, borderRadius: R.xl, boxShadow: shadowSm(), flexDirection: "row", alignItems: "flex-start", justifyContent: "space-between", gap: 18 }}>
-                      <View style={{ flexGrow: 1, minWidth: 0, flexDirection: "column" }}>
-                        <Text style={{ fontFamily: FONT_UI, fontSize: 13, fontWeight: 600, lineHeight: 18, color: C.text }}>
-                          将输出到 /dev/null 的命令视为风险
-                        </Text>
-                        <Text style={{ marginTop: 2, fontFamily: FONT_UI, fontSize: 12, lineHeight: 18, color: C.textMuted, maxWidth: 400 }}>
-                          开启后，包含 {"> /dev/null"} 的命令也会被视为风险命令并需要确认。
-                        </Text>
+                    {/* default execution mode for new conversations */}
+                    <View style={{ paddingLeft: 20, paddingRight: 20, paddingTop: 16, paddingBottom: 16, marginBottom: 12, backgroundColor: C.bgCard, borderWidth: 1, borderColor: C.border, borderRadius: R.xl, boxShadow: shadowSm(), flexDirection: "column" }}>
+                      <View style={{ flexDirection: "row", alignItems: "flex-start", justifyContent: "space-between", gap: 18 }}>
+                        <View style={{ flexGrow: 1, minWidth: 0, flexDirection: "column" }}>
+                          <Text style={{ fontFamily: FONT_UI, fontSize: 13, fontWeight: 600, lineHeight: 18, color: C.text }}>
+                            执行模式
+                          </Text>
+                          <Text style={{ marginTop: 2, fontFamily: FONT_UI, fontSize: 12, lineHeight: 18, color: C.textMuted, maxWidth: 370 }}>
+                            新建 AI 对话的默认执行模式。已有对话保持自己的模式，可在对话输入区单独切换。
+                          </Text>
+                        </View>
+                        <Select
+                          testID="ai-execution-mode-default"
+                          accessibilityLabel="默认执行模式"
+                          options={AI_EXECUTION_MODES.map((m) => ({
+                            value: m.value,
+                            label: m.label,
+                            testID: `ai-execution-mode-default-option-${m.value}`,
+                          }))}
+                          value={executionMode()}
+                          onChange={({ value }) => executionMode.set(normalizeExecutionMode(value))}
+                          style={{ height: 36, width: 150, flexShrink: 0 }}
+                        />
                       </View>
-                      <Switch testID="ai-ignore-devnull" on={() => !ignoreDevNull()} onToggle={() => ignoreDevNull.set(!ignoreDevNull())} />
+                      <Text testID="ai-execution-mode-description" style={{ marginTop: 10, fontFamily: FONT_UI, fontSize: 12, lineHeight: 18, color: C.textSecondary }}>
+                        {`${executionModeOption().label}（${executionModeOption().english}）：${executionModeOption().description}`}
+                      </Text>
                     </View>
 
                     {/* blacklist */}

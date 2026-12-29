@@ -7,11 +7,12 @@ import { effect, signal, untracked } from "nsgo";
 import {
   aiCancelChat,
   aiChatStream,
-  aiClassifyCommand,
   aiExecCommand,
   aiGetEnv,
   aiNewAgentSession,
   aiPause,
+  aiPrepareCommand,
+  aiRevokeCommandConfirmation,
   aiStopCommand,
   newUUID,
   releaseMemory,
@@ -33,6 +34,7 @@ import {
   normalizeBlacklistEntries,
   normalizeChatSelection,
   normalizeEnv,
+  normalizeExecutionMode,
   normalizeProvider,
   persistConversationUpdate,
   readStoredAIConfig,
@@ -45,6 +47,7 @@ import {
   type AIConversation,
   type ConversationMeta,
   type AIEntry,
+  type AIExecutionMode,
   type AIMessageEntry,
   type AIProviderData,
   type AIShellEnvData,
@@ -93,8 +96,8 @@ function restoredConversationFromWindow(
   if (win.chatProvider !== "" && win.chatModel !== "") {
     c.chatProvider = win.chatProvider;
   c.chatModel = win.chatModel;
-  if (win.securityAccess !== undefined) c.securityAccess = win.securityAccess;
   }
+  if (win.executionMode !== undefined) c.executionMode = win.executionMode;
   c.title = win.title || CONVERSATION_DEFAULT_TITLE;
   c.entries = win.entries;
   c.entryStart = win.start;
@@ -115,7 +118,6 @@ export function createAIController(ctx: AIContext): AIController {
   const configErrorSig = signal(stored.error);
   const panelOpenSig = signal(true);
   const configOpenSig = signal(false);
-  const fullAccessSig = signal(false);
   const confirmSig = signal<AIConfirmRequest | null>(null);
   const chatsSig = signal<Record<string, AIConversation[]>>({});
   // A read-only older page loaded on demand while the resident conversation
@@ -263,7 +265,7 @@ export function createAIController(ctx: AIContext): AIController {
     ensureSessionChats(sid);
     const cur = configSig();
     const fresh = blankConversation(newUUID(), aiNewAgentSession(), Date.now(), cur.chatProvider, cur.chatModel);
-    fresh.securityAccess = cur.globalSecurityAccess;
+    fresh.executionMode = cur.executionMode;
     clearHistory();
     pendingSig.set({ ...pendingSig(), [viewId]: fresh });
     viewsSig.set({ ...views, [viewId]: { sessionId: sid, activeId: fresh.id } });
@@ -292,7 +294,7 @@ export function createAIController(ctx: AIContext): AIController {
           chatProvider: conversation.chatProvider,
           chatModel: conversation.chatModel,
           agentSessionId: conversation.agentSessionId,
-          securityAccess: conversation.securityAccess,
+          executionMode: conversation.executionMode,
           createdAt: conversation.createdAt,
           updatedAt: conversation.updatedAt,
           entryStart: conversation.entryStart,
@@ -414,6 +416,17 @@ export function createAIController(ctx: AIContext): AIController {
     const pending = pendingSig()[viewId];
     if (pending && pending.id === view.activeId) return pending;
     return (chatsSig()[sid] ?? []).find((c) => c.id === view.activeId) ?? null;
+  };
+
+  const currentExecutionMode = (): AIExecutionMode =>
+    normalizeExecutionMode(activeConversation()?.executionMode ?? configSig().executionMode);
+
+  const setExecutionMode = (mode: AIExecutionMode) => {
+    const next = normalizeExecutionMode(mode);
+    const sid = ctx.sessionId();
+    const active = activeConversation();
+    if (!sid || !active) return;
+    patchConversation(sid, active.id, (c) => ({ ...c, executionMode: next }), true);
   };
 
   const activeHistoryPage = (): AIHistoryPage | null => {
@@ -574,14 +587,15 @@ export function createAIController(ctx: AIContext): AIController {
       .filter((p) => p.name !== "" || p.baseURL !== "" || p.apiToken !== "" || p.models.length > 0);
     const chat = normalizeChatSelection(providers, cfg.chatProvider, cfg.chatModel);
     const rawSteps = Number(cfg.maxSteps);
+    const rawTimeout = Number(cfg.commandTimeoutSeconds);
     persistConfig({
       providers,
       chatProvider: chat.providerId,
       chatModel: chat.model,
       maxSteps: Number.isFinite(rawSteps) && rawSteps >= 1 ? Math.min(1000, Math.round(rawSteps)) : 20,
-      devNullRedirectHazard: !!cfg.devNullRedirectHazard,
+      commandTimeoutSeconds: Number.isFinite(rawTimeout) && rawTimeout >= 1 ? Math.min(3600, Math.round(rawTimeout)) : 60,
       blacklist: normalizeBlacklistEntries(cfg.blacklist),
-      globalSecurityAccess: !!cfg.globalSecurityAccess,
+      executionMode: normalizeExecutionMode(cfg.executionMode),
     });
     toast.show("AI 配置已保存");
   };
@@ -670,7 +684,7 @@ export function createAIController(ctx: AIContext): AIController {
     const id = newUUID();
     const cur = configSig();
     const fresh = blankConversation(id, aiNewAgentSession(), Date.now(), cur.chatProvider, cur.chatModel);
-    fresh.securityAccess = cur.globalSecurityAccess;
+    fresh.executionMode = cur.executionMode;
     pendingSig.set({ ...pendingSig(), [viewId]: fresh });
     viewsSig.set({ ...viewsSig(), [viewId]: { sessionId: sid, activeId: fresh.id } });
     unloadDormantConversations(sid);
@@ -1126,15 +1140,74 @@ export function createAIController(ctx: AIContext): AIController {
           continue;
         }
 
-        const full = fullAccessSig() || activeConversation()?.securityAccess === true;
+        const mode = currentExecutionMode();
+        const full = mode === "full";
         let reasons: string[] = [];
         let needsConfirm = false;
+        let blocked = false;
+        let confirmationToken = "";
+        let host = "";
+        let cwd = "";
+        let prepareError = "";
         if (!full) {
-          const risk = aiClassifyCommand(command);
+          const prep = await aiPrepareCommand(tabId, sid, command, mode);
+          const risk = (prep?.risk ?? {}) as { reasons?: unknown[]; requiresConfirm?: boolean; blocked?: boolean };
           reasons = Array.isArray(risk.reasons) ? risk.reasons.map((r) => String(r)) : [];
-          needsConfirm = !!risk.requiresConfirm;
+          blocked = !!risk.blocked;
+          needsConfirm = !!risk.requiresConfirm && !blocked;
+          confirmationToken = String(prep?.confirmationToken ?? "");
+          host = String(prep?.host ?? "");
+          cwd = String(prep?.cwd ?? "");
+          prepareError = String(prep?.error ?? "");
+          if (!blocked && prepareError === "" && needsConfirm && confirmationToken === "") {
+            prepareError = "未能生成命令确认凭证，命令未执行。";
+          }
+        } else {
+          const env = envsSig()[tabId];
+          host = env?.host ?? "";
+          cwd = env?.cwd ?? "";
         }
         const entryId = newUUID();
+
+        // Blocked commands never reach the confirmation UI and never receive
+        // a confirmation token. Preparation failures (for example a closed
+        // session) are likewise reported without running the command.
+        if (blocked || prepareError !== "") {
+          const deniedByPolicy = blocked;
+          const output = deniedByPolicy ? "该命令属于高危操作，已被安全策略禁止执行。" : prepareError;
+          patchConversation(
+            sid,
+            cid,
+            (c) => ({
+              ...c,
+              phase: deniedByPolicy ? "AI 正在继续思考…" : "命令无法执行",
+              updatedAt: Date.now(),
+              entries: [
+                ...c.entries,
+                {
+                  id: entryId,
+                  kind: "command",
+                  command,
+                  host,
+                  cwd,
+                  status: deniedByPolicy ? "denied" : "failed",
+                  riskReasons: reasons,
+                  output,
+                  exitCode: -1,
+                  expanded: false,
+                },
+              ],
+            }),
+            true,
+          );
+          const content = deniedByPolicy
+            ? `该命令已被安全策略禁止执行，未运行。原因：${reasons.join("；")}`
+            : `命令无法执行，未运行：${prepareError}`;
+          msgs.push({ role: "tool", toolCallId: callId, toolName: call.name, content });
+          rememberMessages(sid, cid, msgs);
+          continue;
+        }
+
         patchConversation(
           sid,
           cid,
@@ -1148,6 +1221,8 @@ export function createAIController(ctx: AIContext): AIController {
                 id: entryId,
                 kind: "command",
                 command,
+                host,
+                cwd,
                 status: needsConfirm ? "awaiting" : "running",
                 riskReasons: reasons,
                 output: "",
@@ -1167,9 +1242,15 @@ export function createAIController(ctx: AIContext): AIController {
             entryId,
             command,
             reasons,
+            host,
+            cwd,
           });
-          if (!turnCurrent(sid, cid, tabId)) return;
+          if (!turnCurrent(sid, cid, tabId)) {
+            aiRevokeCommandConfirmation(confirmationToken);
+            return;
+          }
           if (!allowed) {
+            aiRevokeCommandConfirmation(confirmationToken);
             patchEntry(
               sid,
               cid,
@@ -1193,7 +1274,7 @@ export function createAIController(ctx: AIContext): AIController {
         let isStopped = false;
         let newCwd = "";
         try {
-          const r = await aiExecCommand(execId, tabId, command, needsConfirm || full);
+          const r = await aiExecCommand(execId, tabId, sid, command, confirmationToken, mode);
           out = String(r.output ?? "");
           exitCode = Number(r.exitCode ?? 0);
           isStopped = !!r.stopped;
@@ -1505,8 +1586,8 @@ export function createAIController(ctx: AIContext): AIController {
   return {
     config: configSig,
     configError: configErrorSig,
-    fullAccess: fullAccessSig,
-    toggleFullAccess: () => fullAccessSig.set(!fullAccessSig()),
+    executionMode: currentExecutionMode,
+    setExecutionMode,
     panelOpen: panelOpenSig,
     configOpen: configOpenSig,
     confirm: confirmSig,

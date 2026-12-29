@@ -3,7 +3,6 @@ package backend
 import (
 	"fmt"
 	"path"
-	"regexp"
 	"sort"
 	"strings"
 	"unicode"
@@ -15,6 +14,7 @@ import (
 type AICommandRisk struct {
 	Level           string
 	RequiresConfirm bool
+	Blocked         bool
 	Reasons         []string
 }
 
@@ -39,6 +39,37 @@ var safeCommands = map[string]bool{
 	"seq": true, "findmnt": true, "find": true, "curl": true, "tar": true, "unzip": true,
 	"sed": true, "awk": true, "git": true, "systemctl": true, "ip": true,
 	"ifconfig": true, "mount": true, "docker": true, "kubectl": true,
+}
+
+// confirmationOnlyCommands can expose credentials or sensitive command
+// history to the model even when they do not modify anything. Other tools
+// with risky options/subcommands are handled by the specific rules below.
+var confirmationOnlyCommands = map[string]bool{
+	"env": true, "printenv": true, "history": true, "exit": true,
+}
+
+// blockedCommands are destructive or privilege-changing operations that are
+// denied outright. The explicit full-access mode remains the only bypass.
+var blockedCommands = map[string]string{
+	"sudo":         "可能以更高权限执行命令",
+	"su":           "可能切换用户身份",
+	"doas":         "可能以更高权限执行命令",
+	"fdisk":        "可能修改磁盘分区",
+	"parted":       "可能修改磁盘分区",
+	"shutdown":     "可能关闭系统",
+	"reboot":       "可能重启系统",
+	"halt":         "可能关闭系统",
+	"poweroff":     "可能关闭系统",
+	"useradd":      "可能创建系统用户",
+	"userdel":      "可能删除系统用户",
+	"passwd":       "可能修改账户密码",
+	"iptables":     "可能修改防火墙规则",
+	"ip6tables":    "可能修改防火墙规则",
+	"ufw":          "可能修改防火墙规则",
+	"firewall-cmd": "可能修改防火墙规则",
+	"wget":         "可能下载并写入文件或向外部发送请求",
+	"eval":         "可能执行任意内联命令",
+	"exec":         "可能替换当前 Shell 进程",
 }
 
 var destructiveReasons = map[string]string{
@@ -303,9 +334,17 @@ func splitShellCommandWith(command string, devNullHazard bool) (segments [][]str
 			}
 			flushWord()
 		case '<':
-			addHazard("包含输入重定向或 Here-doc，风险无法自动判断")
 			if i+1 < len(runes) && runes[i+1] == '<' {
+				// << / <<< (here-doc or here-string) always carry their own
+				// input text and cannot be treated as a /dev/null discard.
 				i++
+				addHazard("包含输入重定向或 Here-doc，风险无法自动判断")
+				flushWord()
+				continue
+			}
+			target := consumeRedirectTarget(runes, &i)
+			if devNullHazard || !isDevNullTarget(target) {
+				addHazard("包含输入重定向，可能读取文件或注入内容")
 			}
 			flushWord()
 		case '(', ')':
@@ -383,7 +422,8 @@ func consumeRedirectTarget(runes []rune, i *int) string {
 }
 
 func isDevNullTarget(target string) bool {
-	return strings.TrimSpace(target) == "/dev/null"
+	target = strings.TrimSpace(target)
+	return target != "" && path.Clean(target) == "/dev/null"
 }
 
 func isEnvAssignment(word string) bool {
@@ -448,9 +488,6 @@ type AICommandRiskOptions struct {
 	// Blacklist holds command names (or path.Match patterns) that always
 	// require confirmation, even when the built-in rules would allow them.
 	Blacklist []string
-	// DevNullRedirectHazard reports dev/null redirections as hazards instead
-	// of stripping them before analysis.
-	DevNullRedirectHazard bool
 }
 
 // defaultAIBlacklist is the built-in dangerous command list shown in the
@@ -533,6 +570,12 @@ func segmentRiskWith(words []string, opts AICommandRiskOptions) []string {
 		}
 		return []string{fmt.Sprintf("命令 %q 在黑名单中，需人工确认", cmd)}
 	}
+	if confirmationOnlyCommands[cmd] {
+		if reason, ok := destructiveReasons[cmd]; ok {
+			return []string{"命令 " + cmd + reason + "，需人工确认"}
+		}
+		return []string{fmt.Sprintf("命令 %q 可能访问敏感信息、网络或修改系统状态，需人工确认", cmd)}
+	}
 
 	if cmd == "env" {
 		// env with a command wraps another command; only bare env/assignments
@@ -561,6 +604,10 @@ func segmentRiskWith(words []string, opts AICommandRiskOptions) []string {
 		}
 		return nil
 	case "sed":
+		if !hasArg(args, "-n") {
+			return []string{"sed 未使用 -n 时可能写入或执行脚本，需人工确认"}
+		}
+		script := ""
 		for _, a := range args {
 			if a == "--in-place" || strings.HasPrefix(a, "--in-place=") {
 				return []string{"sed 可能原地修改文件"}
@@ -568,11 +615,24 @@ func segmentRiskWith(words []string, opts AICommandRiskOptions) []string {
 			if len(a) > 1 && a[0] == '-' && a[1] != '-' && strings.IndexByte(a, 'i') > 0 {
 				return []string{"sed 带有 -i 参数，可能原地修改文件"}
 			}
+			if a == "-e" || strings.HasPrefix(a, "-e") || strings.HasPrefix(a, "--expression") || a == "-f" || strings.HasPrefix(a, "-f") || strings.HasPrefix(a, "--file") {
+				return []string{"sed 使用 -e/-f 时风险无法自动判断，需人工确认"}
+			}
+		}
+		for _, a := range args {
+			if strings.HasPrefix(a, "-") {
+				continue
+			}
+			script = a
+			break
+		}
+		if strings.ContainsAny(strings.ToLower(script), "ew") {
+			return []string{"sed 脚本可能执行命令或写入文件，需人工确认"}
 		}
 		return nil
 	case "awk":
 		joined := strings.ToLower(strings.Join(args, " "))
-		if strings.Contains(joined, "system(") || strings.Contains(joined, "getline") {
+		if strings.Contains(joined, "system(") || strings.Contains(joined, "getline") || strings.ContainsAny(joined, ">|") {
 			return []string{"awk 脚本可能执行外部命令或读写文件"}
 		}
 		return nil
@@ -731,6 +791,9 @@ func segmentRiskWith(words []string, opts AICommandRiskOptions) []string {
 				// stats without --no-stream keeps running until stopped.
 				return []string{"docker stats 未指定 --no-stream 会持续运行"}
 			}
+			if sub == "logs" && (shortFlagHas(args, 'f') || hasArg(args, "--follow")) {
+				return []string{"docker logs 跟随输出会持续运行"}
+			}
 			return nil
 		case "system":
 			sub2, _ := firstNonFlag(rest)
@@ -748,6 +811,9 @@ func segmentRiskWith(words []string, opts AICommandRiskOptions) []string {
 		sub, rest := firstNonFlag(args)
 		switch sub {
 		case "get", "describe", "logs", "version", "explain", "api-resources", "cluster-info":
+			if sub == "logs" && (shortFlagHas(args, 'f') || hasArg(args, "--follow")) {
+				return []string{"kubectl logs 跟随输出会持续运行"}
+			}
 			return nil
 		case "config":
 			sub2, _ := firstNonFlag(rest)
@@ -758,6 +824,37 @@ func segmentRiskWith(words []string, opts AICommandRiskOptions) []string {
 		default:
 			return []string{"kubectl 子命令可能修改集群资源"}
 		}
+	case "journalctl":
+		for _, a := range args {
+			low := strings.ToLower(a)
+			if strings.HasPrefix(low, "--vacuum") || hasArg([]string{low}, "--rotate", "--flush", "--sync", "--relinquish-var", "--smart-relinquish-var", "--setup-keys", "--update-catalog", "-f", "--follow") {
+				return []string{"journalctl 带有可能修改日志或持续跟随的选项"}
+			}
+		}
+		return nil
+	case "dmesg":
+		for _, a := range args {
+			low := strings.ToLower(a)
+			if hasArg([]string{low}, "-c", "--clear", "-C", "--read-clear", "-n", "--console-level", "-D", "--console-off", "-E", "--console-on", "-f", "--follow", "-w", "--follow-new") {
+				return []string{"dmesg 带有可能清空日志、修改控制台或持续跟随的选项"}
+			}
+		}
+		return nil
+	case "ping":
+		limited := false
+		for _, a := range args {
+			low := strings.ToLower(a)
+			if hasArg([]string{low}, "-f", "--flood") {
+				return []string{"ping 使用洪水模式可能造成网络压力"}
+			}
+			if strings.HasPrefix(low, "-c") || strings.HasPrefix(low, "-w") || strings.HasPrefix(low, "-W") || strings.HasPrefix(low, "--count") || strings.HasPrefix(low, "--deadline") {
+				limited = true
+			}
+		}
+		if !limited {
+			return []string{"ping 未限制次数或超时，可能持续运行"}
+		}
+		return nil
 	}
 	// Options of common read-only commands that can still change files.
 	if cmd == "hostname" || cmd == "clear" || cmd == "exit" {
@@ -779,15 +876,187 @@ func dedupeStrings(items []string) []string {
 	return out
 }
 
-// devNullRedirectRe matches redirections whose target is /dev/null, such as
-// 2>/dev/null, >/dev/null, &>/dev/null and >>/dev/null.
-var devNullRedirectRe = regexp.MustCompile(`(?:&>>?|\d?>>?)[ \t]*/dev/null`)
+// hasDanglingShellOperator reports leading/trailing control operators or an
+// unterminated escape. Control characters inside quotes are literal text.
+func hasDanglingShellOperator(command string) bool {
+	var quote byte
+	escaped := false
+	last := byte(0)
+	for i := 0; i < len(command); i++ {
+		c := command[i]
+		if escaped {
+			escaped = false
+			last = c
+			continue
+		}
+		if quote != 0 {
+			if c == '\\' && quote == '"' {
+				escaped = true
+				continue
+			}
+			if c == quote {
+				quote = 0
+			}
+			last = c
+			continue
+		}
+		switch c {
+		case '\\':
+			escaped = true
+		case '\'', '"':
+			quote = c
+		case ' ', '\t', '\r', '\n':
+			continue
+		default:
+			last = c
+		}
+	}
+	if escaped || quote != 0 {
+		return true
+	}
+	if last == '|' || last == '&' || last == ';' {
+		return true
+	}
+	trimmed := strings.TrimSpace(command)
+	return strings.HasPrefix(trimmed, "|") || strings.HasPrefix(trimmed, "&") || strings.HasPrefix(trimmed, ";")
+}
 
-// stripDevNullRedirects removes redirections to /dev/null before risk
-// analysis: discarding output does not make a command more dangerous, and the
-// original command is still executed unchanged.
-func stripDevNullRedirects(command string) string {
-	return devNullRedirectRe.ReplaceAllString(command, "")
+func isRootDeleteTarget(target string) bool {
+	cleaned := path.Clean(target)
+	return cleaned == "/" || strings.HasPrefix(cleaned, "/*")
+}
+
+func isRecursiveForceRootRemove(args []string) bool {
+	recursive, force := false, false
+	for _, a := range args {
+		if a == "--" {
+			continue
+		}
+		if strings.HasPrefix(a, "--") {
+			switch a {
+			case "--recursive":
+				recursive = true
+			case "--force":
+				force = true
+			}
+			continue
+		}
+		if strings.HasPrefix(a, "-") && len(a) > 1 {
+			if strings.ContainsAny(a[1:], "rR") {
+				recursive = true
+			}
+			if strings.Contains(a[1:], "f") {
+				force = true
+			}
+		}
+	}
+	if !recursive || !force {
+		return false
+	}
+	for _, a := range args {
+		if a == "--" || strings.HasPrefix(a, "-") {
+			continue
+		}
+		if isRootDeleteTarget(a) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasShortFlag(args []string, flag string) bool {
+	for _, a := range args {
+		if a == flag {
+			return true
+		}
+	}
+	return false
+}
+
+// hasShortOption reports whether a short option (including a combined option
+// cluster such as -ec or -lc) contains letter.
+func hasShortOption(args []string, letter byte) bool {
+	for _, a := range args {
+		if len(a) > 1 && a[0] == '-' && a[1] != '-' && strings.IndexByte(a[1:], letter) >= 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func hasUploadFileArg(args []string) bool {
+	for _, a := range args {
+		if a == "--upload-file" || a == "-T" || strings.HasPrefix(a, "--upload-file=") || (strings.HasPrefix(a, "-T") && len(a) > 2) {
+			return true
+		}
+	}
+	return false
+}
+
+// blockedCommandReasons returns hard-deny reasons for destructive or
+// privilege-changing commands. Unlike ordinary risky commands these cannot
+// be approved with a one-time confirmation token.
+func blockedCommandReasons(words []string) []string {
+	i := 0
+	for i < len(words) && isEnvAssignment(words[i]) {
+		i++
+	}
+	if i >= len(words) {
+		return nil
+	}
+	cmd := strings.ToLower(path.Base(words[i]))
+	args := words[i+1:]
+	if reason, ok := blockedCommands[cmd]; ok {
+		return []string{"高危操作（" + cmd + "）：" + reason + "，禁止直接执行"}
+	}
+	if cmd == "mkfs" || strings.HasPrefix(cmd, "mkfs.") {
+		return []string{"高危操作（mkfs）：可能格式化文件系统，禁止直接执行"}
+	}
+	if cmd == "env" {
+		for j := 0; j < len(args); j++ {
+			a := args[j]
+			if strings.HasPrefix(a, "-") {
+				if a == "-u" || a == "--unset" {
+					j++
+				}
+				continue
+			}
+			if isEnvAssignment(a) {
+				continue
+			}
+			return blockedCommandReasons(args[j:])
+		}
+		return nil
+	}
+	if cmd == "rm" && isRecursiveForceRootRemove(args) {
+		return []string{"高危操作（rm -rf /）：可能递归强制删除根目录，禁止直接执行"}
+	}
+	if cmd == "curl" && hasUploadFileArg(args) {
+		return []string{"高危操作（curl 上传）：可能将本地文件发送到外部，禁止直接执行"}
+	}
+	switch cmd {
+	case "sh", "bash", "zsh", "dash", "ksh", "fish":
+		if hasShortOption(args, 'c') {
+			return []string{"高危操作（" + cmd + " -c）：可能执行任意内联脚本，禁止直接执行"}
+		}
+	case "python", "python3":
+		if hasShortOption(args, 'c') {
+			return []string{"高危操作（" + cmd + " -c）：可能执行任意内联代码，禁止直接执行"}
+		}
+	case "node", "nodejs":
+		if hasShortOption(args, 'e') || hasShortOption(args, 'p') || hasShortFlag(args, "--eval") || hasShortFlag(args, "--print") {
+			return []string{"高危操作（" + cmd + " -e）：可能执行任意内联代码，禁止直接执行"}
+		}
+	case "perl", "ruby", "lua":
+		if hasShortOption(args, 'e') {
+			return []string{"高危操作（" + cmd + " -e）：可能执行任意内联代码，禁止直接执行"}
+		}
+	case "php":
+		if hasShortOption(args, 'r') {
+			return []string{"高危操作（php -r）：可能执行任意内联代码，禁止直接执行"}
+		}
+	}
+	return nil
 }
 
 // classifyCommandRisk decides whether a command may run directly or must be
@@ -804,25 +1073,31 @@ func classifyCommandRiskWith(command string, opts AICommandRiskOptions) AIComman
 	if trimmed == "" {
 		return AICommandRisk{Level: "confirm", RequiresConfirm: true, Reasons: []string{"命令为空，无法判断风险"}}
 	}
-	cleaned := trimmed
-	if !opts.DevNullRedirectHazard {
-		cleaned = strings.TrimSpace(stripDevNullRedirects(trimmed))
-		if cleaned == "" {
-			return AICommandRisk{Level: "confirm", RequiresConfirm: true, Reasons: []string{"无法解析命令，需人工确认"}}
-		}
-	}
-	segments, hazards := splitShellCommandWith(cleaned, opts.DevNullRedirectHazard)
+	// Redirections whose target is explicitly /dev/null are harmless discards
+	// and stay eligible for automatic execution. Any other redirection remains
+	// a hazard and therefore requires explicit confirmation.
+	segments, hazards := splitShellCommandWith(trimmed, false)
 	reasons := append([]string(nil), hazards...)
 	if len(segments) == 0 && len(hazards) == 0 {
 		reasons = append(reasons, "无法解析命令，需人工确认")
 	}
+	if hasDanglingShellOperator(trimmed) {
+		reasons = append(reasons, "Shell 连接符位置不完整，风险无法自动判断")
+	}
+	blockedReasons := []string{}
 	for _, seg := range segments {
+		blockedReasons = append(blockedReasons, blockedCommandReasons(seg)...)
 		reasons = append(reasons, segmentRiskWith(seg, opts)...)
 	}
 	if len(segments) == 0 && len(hazards) > 0 {
 		reasons = append(reasons, "命令结构无法完整解析，需人工确认")
 	}
+	blockedReasons = dedupeStrings(blockedReasons)
 	reasons = dedupeStrings(reasons)
+	if len(blockedReasons) > 0 {
+		allReasons := dedupeStrings(append(blockedReasons, reasons...))
+		return AICommandRisk{Level: "block", Blocked: true, RequiresConfirm: false, Reasons: allReasons}
+	}
 	if len(reasons) > 0 {
 		return AICommandRisk{Level: "confirm", RequiresConfirm: true, Reasons: reasons}
 	}

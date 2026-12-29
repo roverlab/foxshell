@@ -404,7 +404,7 @@ func TestAIChatWindowAndPartialUpdate(t *testing.T) {
 	patch, _ := json.Marshal(map[string]any{
 		"title": "windowed-2", "draft": "draft-2",
 		"usage": map[string]any{"totalPrompt": 99}, "chatProvider": "provider-2", "chatModel": "model-2",
-		"agentSessionId": "agent-2", "updatedAt": 555,
+		"agentSessionId": "agent-2", "executionMode": "ask", "updatedAt": 555,
 		"entryStart": 95, "entries": tail,
 		"messages": []map[string]any{{"role": "user", "content": "new-context"}},
 	})
@@ -414,16 +414,20 @@ func TestAIChatWindowAndPartialUpdate(t *testing.T) {
 
 	plain := loadStoredConversationForTest(t, root, sid, cid)
 	var stored struct {
-		Title    string            `json:"title"`
-		Draft    string            `json:"draft"`
-		Entries  []json.RawMessage `json:"entries"`
-		Messages []json.RawMessage `json:"messages"`
+		Title         string            `json:"title"`
+		Draft         string            `json:"draft"`
+		ExecutionMode string            `json:"executionMode"`
+		Entries       []json.RawMessage `json:"entries"`
+		Messages      []json.RawMessage `json:"messages"`
 	}
 	if err := json.Unmarshal(plain, &stored); err != nil {
 		t.Fatalf("stored conversation json: %v", err)
 	}
 	if stored.Title != "windowed-2" || stored.Draft != "draft-2" || len(stored.Entries) != 97 {
 		t.Fatalf("stored after partial update title=%q draft=%q entries=%d", stored.Title, stored.Draft, len(stored.Entries))
+	}
+	if stored.ExecutionMode != AIExecutionModeAsk {
+		t.Fatalf("stored executionMode = %q, want %q", stored.ExecutionMode, AIExecutionModeAsk)
 	}
 	if got := contentOf(stored.Entries[92]); got != "answer-092" {
 		t.Fatalf("unloaded prefix entry 92 = %q, want answer-092", got)

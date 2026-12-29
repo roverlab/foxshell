@@ -95,11 +95,10 @@ func syncFingerprintFixture() SyncPayload {
 				{ID: "55555555-5555-4555-8555-555555555555", Name: "Provider One", BaseURL: "https://one.example/v1", APIToken: "token-one", Models: []AIModel{{ID: "model-a", Name: "Model A"}, {ID: "model-b", Name: "Model B", Manual: true}}},
 				{ID: "66666666-6666-4666-8666-666666666666", Name: "Provider Two", BaseURL: "https://two.example/v1", APIToken: "token-two", Models: []AIModel{{ID: "model-c", Name: "Model C"}}},
 			},
-			ChatProvider:          "55555555-5555-4555-8555-555555555555",
-			ChatModel:             "model-a",
-			MaxSteps:              20,
-			DevNullRedirectHazard: false,
-			Blacklist:             []string{"rm"},
+			ChatProvider: "55555555-5555-4555-8555-555555555555",
+			ChatModel:    "model-a",
+			MaxSteps:     20,
+			Blacklist:    []string{"rm"},
 		},
 	}
 }
@@ -123,8 +122,9 @@ func TestSyncConfigFingerprintOnlySyncedContent(t *testing.T) {
 	metadataOnly.Platform = "linux"
 	metadataOnly.UpdatedAt = metadataOnly.UpdatedAt.Add(72 * time.Hour)
 	metadataOnly.AI.MaxSteps = 99
-	metadataOnly.AI.DevNullRedirectHazard = true
 	metadataOnly.AI.Blacklist = []string{"shutdown", "reboot"}
+	metadataOnly.AI.CommandTimeoutSeconds = 300
+	metadataOnly.AI.ExecutionMode = AIExecutionModeFull
 	if got := fingerprint(t, metadataOnly); got != base {
 		t.Fatalf("metadata or device-local safety settings changed fingerprint:\n got %s\nwant %s", got, base)
 	}
@@ -402,7 +402,7 @@ func TestSyncMerge(t *testing.T) {
 		t.Fatalf("key merge = added %d updated %d len %d", kAdd, kUpd, len(mk))
 	}
 
-	localAI := AIConfig{Providers: []AIProvider{{ID: "p1", Name: "old", Models: []AIModel{{ID: "m1", Name: "m1"}}}}, ChatProvider: "p1", ChatModel: "m1", MaxSteps: 42, DevNullRedirectHazard: true}
+	localAI := AIConfig{Providers: []AIProvider{{ID: "p1", Name: "old", Models: []AIModel{{ID: "m1", Name: "m1"}}}}, ChatProvider: "p1", ChatModel: "m1", MaxSteps: 42, CommandTimeoutSeconds: 300, ExecutionMode: AIExecutionModeAsk}
 	remoteAI := AIConfig{Providers: []AIProvider{{ID: "p1", Name: "new"}, {ID: "p2", Name: "p2", Models: []AIModel{{ID: "m2", Name: "m2"}}}}, ChatProvider: "p2", ChatModel: "m2"}
 	mAI, pAdd, pUpd := mergeSyncAIConfig(localAI, remoteAI)
 	if pAdd != 1 || pUpd != 1 || len(mAI.Providers) != 2 {
@@ -417,7 +417,7 @@ func TestSyncMerge(t *testing.T) {
 		t.Fatalf("dangling chat provider = %q", badAI.ChatProvider)
 	}
 	// Device-local safety settings must survive a merge untouched.
-	if mAI.MaxSteps != localAI.MaxSteps || mAI.DevNullRedirectHazard != localAI.DevNullRedirectHazard {
+	if mAI.MaxSteps != localAI.MaxSteps || mAI.CommandTimeoutSeconds != localAI.CommandTimeoutSeconds || mAI.ExecutionMode != localAI.ExecutionMode {
 		t.Fatalf("safety settings changed: %+v", mAI)
 	}
 }

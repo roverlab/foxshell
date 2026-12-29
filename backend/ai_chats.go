@@ -586,7 +586,7 @@ type aiChatStoredConversation struct {
 	ChatProvider   string            `json:"chatProvider"`
 	ChatModel      string            `json:"chatModel"`
 	AgentSessionID string            `json:"agentSessionId"`
-	SecurityAccess *bool             `json:"securityAccess,omitempty"`
+	ExecutionMode  *string           `json:"executionMode,omitempty"`
 	Messages       []json.RawMessage `json:"messages"`
 	CreatedAt      int64             `json:"createdAt"`
 	UpdatedAt      int64             `json:"updatedAt"`
@@ -603,7 +603,7 @@ type aiChatWindowResponse struct {
 	ChatProvider   string            `json:"chatProvider"`
 	ChatModel      string            `json:"chatModel"`
 	AgentSessionID string            `json:"agentSessionId"`
-	SecurityAccess *bool             `json:"securityAccess,omitempty"`
+	ExecutionMode  *string           `json:"executionMode,omitempty"`
 	CreatedAt      int64             `json:"createdAt"`
 	UpdatedAt      int64             `json:"updatedAt"`
 	Entries        []json.RawMessage `json:"entries"`
@@ -624,7 +624,7 @@ type aiChatConversationUpdate struct {
 	ChatProvider   *string            `json:"chatProvider,omitempty"`
 	ChatModel      *string            `json:"chatModel,omitempty"`
 	AgentSessionID *string            `json:"agentSessionId,omitempty"`
-	SecurityAccess *bool              `json:"securityAccess,omitempty"`
+	ExecutionMode  *string            `json:"executionMode,omitempty"`
 	CreatedAt      *int64             `json:"createdAt,omitempty"`
 	UpdatedAt      *int64             `json:"updatedAt,omitempty"`
 	EntryStart     *int               `json:"entryStart,omitempty"`
@@ -736,7 +736,7 @@ func loadAIChatWindowFromDir(root, sid, cid string, before, maxEntries, maxBytes
 		ChatProvider:   stored.ChatProvider,
 		ChatModel:      stored.ChatModel,
 		AgentSessionID: stored.AgentSessionID,
-		SecurityAccess: stored.SecurityAccess,
+		ExecutionMode:  stored.ExecutionMode,
 		CreatedAt:      stored.CreatedAt,
 		UpdatedAt:      stored.UpdatedAt,
 		Entries:        entries,
@@ -865,8 +865,9 @@ func updateAIChatConversationToDir(root, sid, cid, patch string) error {
 	if update.AgentSessionID != nil {
 		stored.AgentSessionID = *update.AgentSessionID
 	}
-	if update.SecurityAccess != nil {
-		stored.SecurityAccess = update.SecurityAccess
+	if update.ExecutionMode != nil {
+		mode := normalizeAIExecutionMode(*update.ExecutionMode)
+		stored.ExecutionMode = &mode
 	}
 	if update.CreatedAt != nil {
 		stored.CreatedAt = *update.CreatedAt

@@ -2045,13 +2045,14 @@ test("AI execution settings configure max steps, dev/null handling and blacklist
   const app = await openWide();
   await configureMockAI(app, "mock-tool");
 
-  // The execution settings page has defaults: 20 steps, ignore /dev/null on
-  // and the built-in dangerous command blacklist.
+  // The execution settings page has defaults: 20 steps and the built-in
+  // dangerous command blacklist. Shell redirections are always confirmed.
   await app.press("id:open-settings");
   await app.waitFor("id:ai-config-dialog");
   await app.press("id:ai-tab-exec");
   await app.waitFor("id:ai-exec-page");
   expect(app.value("id:ai-max-steps")).toBe("20");
+  expect(app.value("id:ai-command-timeout")).toBe("60");
   expect(app.shows("id:ai-blacklist-item-rm")).toBe(true);
   expect(app.shows("id:ai-blacklist-item-sudo")).toBe(true);
   expect(app.shows("id:ai-blacklist-item-docker")).toBe(false);
@@ -2062,11 +2063,20 @@ test("AI execution settings configure max steps, dev/null handling and blacklist
   await app.press("id:ai-save");
   await app.waitFor("id:ai-exec-error");
   expect(app.shows("id:ai-config-dialog")).toBe(true);
+  await app.clear("id:ai-max-steps");
+  await app.type("id:ai-max-steps", "20");
+  await app.clear("id:ai-command-timeout");
+  await app.type("id:ai-command-timeout", "0");
+  await app.press("id:ai-save");
+  await app.waitFor("id:ai-exec-error");
+  expect(app.shows("id:ai-config-dialog")).toBe(true);
+  expect(hasText(app, "命令执行超时必须")).toBe(true);
 
-  // Set 2 steps, add a wildcard blacklist entry, test add/remove entries and
-  // turn off ignoring /dev/null redirects.
+  // Set 2 steps and add a wildcard blacklist entry, then test add/remove.
   await app.clear("id:ai-max-steps");
   await app.type("id:ai-max-steps", "2");
+  await app.clear("id:ai-command-timeout");
+  await app.type("id:ai-command-timeout", "45");
   await app.clear("id:ai-blacklist-input");
   await app.type("id:ai-blacklist-input", "docker*");
   await app.press("id:ai-blacklist-add");
@@ -2078,7 +2088,6 @@ test("AI execution settings configure max steps, dev/null handling and blacklist
   await app.waitFor("id:ai-blacklist-item-watch*");
   await app.press("id:ai-blacklist-remove-watch*");
   await app.waitUntil(() => !app.shows("id:ai-blacklist-item-watch*"));
-  await app.press("id:ai-ignore-devnull");
   await app.press("id:ai-save");
   expect(app.shows("id:ai-config-dialog")).toBe(true);
   await app.press("id:ai-config-close");
@@ -2092,20 +2101,18 @@ test("AI execution settings configure max steps, dev/null handling and blacklist
   expect(hasText(app, "1 轮 2 步")).toBe(true);
   await waitIdle(app);
 
-  // A blacklisted command now requires confirmation even though docker ps is
-  // normally allowed.
+  // A blacklisted command requires confirmation.
   await sendAIMessage(app, "run-docker");
   await app.waitFor("id:ai-confirm-cancel");
   await app.press("id:ai-confirm-cancel");
   await waitForText(app, "已取消执行 docker 命令。");
   await waitIdle(app);
 
-  // With /dev/null redirects no longer ignored, they require confirmation.
+  // A redirection explicitly targeting /dev/null is recognized as safe and
+  // does not require confirmation.
   await sendAIMessage(app, "run-devnull");
-  await app.waitFor("id:ai-confirm-cancel");
-  expect(hasText(app, "包含输出重定向")).toBe(true);
-  await app.press("id:ai-confirm-cancel");
-  await waitForText(app, "已取消执行 devnull 命令。");
+  await waitForText(app, "devnull 命令已执行完成。");
+  expect(app.shows("id:ai-confirm-ok")).toBe(false);
   await waitIdle(app);
 
   // Settings survive a restart; restore defaults for the other tests.
@@ -2116,12 +2123,14 @@ test("AI execution settings configure max steps, dev/null handling and blacklist
   await reopened.press("id:ai-tab-exec");
   await reopened.waitFor("id:ai-exec-page");
   expect(reopened.value("id:ai-max-steps")).toBe("2");
+  expect(reopened.value("id:ai-command-timeout")).toBe("45");
   expect(reopened.shows("id:ai-blacklist-item-docker*")).toBe(true);
   await reopened.clear("id:ai-max-steps");
   await reopened.type("id:ai-max-steps", "20");
+  await reopened.clear("id:ai-command-timeout");
+  await reopened.type("id:ai-command-timeout", "60");
   await reopened.press("id:ai-blacklist-remove-docker*");
   await reopened.waitUntil(() => !reopened.shows("id:ai-blacklist-item-docker*"));
-  await reopened.press("id:ai-ignore-devnull");
   await reopened.press("id:ai-save");
   expect(reopened.shows("id:ai-config-dialog")).toBe(true);
   await reopened.press("id:ai-config-close");
@@ -2137,6 +2146,8 @@ test("AI dangerous commands require confirmation and never run when cancelled", 
   await app.waitFor("id:ai-confirm-ok");
   expect(hasText(app, "rm -rf /tmp/ai-danger")).toBe(true);
   expect(hasText(app, "可能删除文件或目录")).toBe(true);
+  expect(hasText(app, "主机：127.0.0.1")).toBe(true);
+  expect(hasText(app, "目录：")).toBe(true);
   expect(app.shows("id:ai-confirm-ok")).toBe(true);
 
   // Deny: the command entry is marked denied and nothing was executed.
@@ -2159,7 +2170,9 @@ test("AI dangerous commands require confirmation and never run when cancelled", 
   expect(hasText(app, "删除命令已执行完成")).toBe(true);
 
   // Full access mode skips the risk check and runs the command directly.
-  await app.press("id:ai-full-access");
+  await app.press("id:ai-execution-mode");
+  await app.waitFor("id:ai-execution-mode-option-full");
+  await app.press("id:ai-execution-mode-option-full");
   await sendAIMessage(app, "run-danger");
   await app.waitUntil(() => hasText(app, "删除命令已执行完成"), { timeout: 8000 });
   await waitIdle(app);
@@ -2167,10 +2180,30 @@ test("AI dangerous commands require confirmation and never run when cancelled", 
   expect(app.shows("id:ai-confirm-ok")).toBe(false);
 
   // Turning it off restores confirmation for dangerous commands.
-  await app.press("id:ai-full-access");
+  await app.press("id:ai-execution-mode");
+  await app.waitFor("id:ai-execution-mode-option-auto");
+  await app.press("id:ai-execution-mode-option-auto");
   await sendAIMessage(app, "run-danger");
   await app.waitFor("id:ai-confirm-cancel");
   await app.press("id:ai-confirm-cancel");
+});
+
+test("manual approval mode asks before every command including safe ones", async () => {
+  const app = await openWide();
+  await configureMockAI(app, "mock-tool");
+  await startMockSession(app, "ai-ask-mode");
+
+  await app.press("id:ai-execution-mode");
+  await app.waitFor("id:ai-execution-mode-option-ask");
+  await app.press("id:ai-execution-mode-option-ask");
+  await sendAIMessage(app, "run-safe");
+  await app.waitFor("id:ai-confirm-ok");
+  expect(hasText(app, "echo ai-safe")).toBe(true);
+  expect(hasText(app, "当前为手动确认模式")).toBe(true);
+  await app.press("id:ai-confirm-cancel");
+  await waitForText(app, "已取消执行");
+  await waitIdle(app);
+  expect(app.shows("id:ai-confirm-ok")).toBe(false);
 });
 
 test("AI stops a running command and stays usable afterwards", async () => {
@@ -2372,21 +2405,24 @@ test("sync scope persists and restore scope is chosen independently", async () =
   });
 });
 
-test("global security access applies to new conversations only", async () => {
+test("execution mode setting applies to new conversations only", async () => {
   const app = await openWide();
   await app.press("id:open-settings");
   await app.waitFor("id:ai-config-dialog");
   await app.press("id:ai-tab-exec");
-  await app.waitFor("id:ai-global-security-access");
-  await app.press("id:ai-global-security-access");
+  await app.waitFor("id:ai-execution-mode-default");
+  await app.press("id:ai-execution-mode-default");
+  await app.waitFor("id:ai-execution-mode-default-option-ask");
+  await app.press("id:ai-execution-mode-default-option-ask");
+  expect(hasText(app, "Ask for Approval")).toBe(true);
   await app.press("id:ai-save");
-  await app.waitUntil(() => loadAIConfig()?.globalSecurityAccess === true);
+  await app.waitUntil(() => loadAIConfig()?.executionMode === "ask");
   await app.press("id:ai-config-close");
   await app.waitFor("id:ai-config-dialog", { state: "gone" });
 
   await app.press("id:ai-session-new");
   expect(hasText(app, "开始新的对话")).toBe(true);
-  saveAIConfig({ ...loadAIConfig(), globalSecurityAccess: false });
+  saveAIConfig({ ...loadAIConfig(), executionMode: "auto" });
 });
 
 test("terminal schemes export as portable JSON and reject invalid files", async () => {
@@ -3226,6 +3262,18 @@ test("the About menu on the left opens About, checks for updates and offers quit
   expect(app.updateChecks()).toEqual([{ background: false }]);
 });
 
+test("About opens the local data directory with the Open button", async () => {
+  const app = await open("../ui/App.tsx", { width: 1600, height: 900, platform: "windows" });
+  await app.press("id:open-settings");
+  await app.waitFor("id:ai-config-dialog");
+  await app.press("id:ai-tab-about");
+  await app.waitFor("id:about-page");
+  await app.press("id:about-open-data-dir");
+  await app.wait(100);
+  expect(hasText(app, "无法打开本地数据目录")).toBe(false);
+  expect(app.shows("id:about-page")).toBe(true);
+});
+
 test("About menu items map to About, update check and quit actions", () => {
   const hits: string[] = [];
   const items = aboutMenuItems({
@@ -3706,8 +3754,14 @@ test("sync settings include version management and settings include about", asyn
   expect(hasText(app, "关于")).toBe(true);
   expect(hasText(app, "FoxShell")).toBe(true);
   expect(hasText(app, "版本 " + appVersion())).toBe(true);
-  expect(hasText(app, "dev.nsgo.foxshell")).toBe(true);
-  expect(hasText(app, "原生应用")).toBe(true);
+  expect(hasText(app, "应用标识")).toBe(false);
+  expect(hasText(app, "dev.nsgo.foxshell")).toBe(false);
+  expect(hasText(app, "运行方式")).toBe(false);
+  expect(hasText(app, "原生应用")).toBe(false);
+  expect(hasText(app, "本地数据目录")).toBe(true);
+  expect(app.shows("id:about-data-dir-row")).toBe(true);
+  expect(app.shows("id:about-open-data-dir")).toBe(true);
+  expect(hasText(app, "打开")).toBe(true);
 
   // Restore the shared sync config for later tests.
   saveSyncConfig({
@@ -4516,6 +4570,8 @@ test("README demo shows shell and AI assistant working together", async () => {
     chatProvider: providerId,
     chatModel: "deepseek-chat",
     maxSteps: 20,
+    commandTimeoutSeconds: 60,
+    executionMode: "auto",
   });
   const app = await open("../ui/App.tsx", {
     width: 1600,
@@ -4537,8 +4593,8 @@ test("README demo shows shell and AI assistant working together", async () => {
   await sendAIMessage(app, "帮我快速检查一下服务器的健康状况，重点关注磁盘、内存和 nginx。");
   await waitForText(app, "暂时没有发现需要处理的异常");
   await waitIdle(app);
-  // The three read-only checks ran automatically and are shown as completed,
-  // while the summary gives the user a short plain-language answer.
+  // The safe read-only checks, including systemctl status, ran automatically
+  // and are shown as completed.
   expect(hasText(app, "df -h /")).toBe(true);
   expect(hasText(app, "free -h")).toBe(true);
   expect(hasText(app, "systemctl status nginx")).toBe(true);
