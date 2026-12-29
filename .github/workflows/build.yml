@@ -24,7 +24,7 @@ jobs:
             platform: windows
             arch: x64
             nsgo_target: windows_x64
-          - os: macos-26
+          - os: macos-15
             platform: macos
             arch: arm64
             nsgo_target: macos_arm64
