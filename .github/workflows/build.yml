@@ -12,6 +12,11 @@ on:
           - all
           - windows
           - macos
+      version:
+        description: "发布版本号（如 0.1.7；留空使用 backend/VERSION）"
+        required: false
+        default: ""
+        type: string
   push:
     tags:
       - 'v[0-9]+.[0-9]+.[0-9]+'
@@ -56,6 +61,8 @@ jobs:
     needs: prepare
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
+    env:
+      INPUT_VERSION: ${{ github.event_name == 'workflow_dispatch' && inputs.version || '' }}
 
     strategy:
       fail-fast: false
@@ -81,15 +88,27 @@ jobs:
 
       - name: Resolve version
         run: |
-          # backend/VERSION is the single source of truth for the app version.
-          version="$(tr -d ' \t\r\n' < backend/VERSION)"
+          # A manual run may override the version; otherwise backend/VERSION
+          # remains the single source of truth for the app version.
+          version=""
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && -n "${INPUT_VERSION:-}" ]]; then
+            version="$(printf '%s' "${INPUT_VERSION}" | tr -d ' \t\r\n')"
+            version="${version#v}"
+          else
+            version="$(tr -d ' \t\r\n' < backend/VERSION)"
+          fi
           if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.-]+)?$ ]]; then
-            echo "Invalid backend/VERSION value: ${version:-<empty>}" >&2
+            echo "Invalid version value: ${version:-<empty>}" >&2
             exit 1
           fi
           if [[ "${GITHUB_EVENT_NAME}" != "workflow_dispatch" && "${GITHUB_REF_NAME}" != "v${version}" ]]; then
             echo "Release tag ${GITHUB_REF_NAME} does not match backend/VERSION (v${version})" >&2
             exit 1
+          fi
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && -n "${INPUT_VERSION:-}" ]]; then
+            # Keep the embedded app version, package metadata and release tag
+            # identical for a manually specified version.
+            printf '%s\n' "${version}" > backend/VERSION
           fi
           # nsgo.yaml still carries the version for NSGo packaging metadata.
           # Stamp it from the resource for this build so release commits never
@@ -183,6 +202,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       RELEASE_PLATFORM: ${{ github.event_name == 'workflow_dispatch' && inputs.platform || 'all' }}
+      INPUT_VERSION: ${{ github.event_name == 'workflow_dispatch' && inputs.version || '' }}
 
     steps:
       - name: Checkout
@@ -206,9 +226,15 @@ jobs:
 
       - name: Resolve version
         run: |
-          version="$(tr -d ' \t\r\n' < backend/VERSION)"
+          version=""
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && -n "${INPUT_VERSION:-}" ]]; then
+            version="$(printf '%s' "${INPUT_VERSION}" | tr -d ' \t\r\n')"
+            version="${version#v}"
+          else
+            version="$(tr -d ' \t\r\n' < backend/VERSION)"
+          fi
           if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.-]+)?$ ]]; then
-            echo "Invalid backend/VERSION value: ${version:-<empty>}" >&2
+            echo "Invalid version value: ${version:-<empty>}" >&2
             exit 1
           fi
           if [[ "${GITHUB_EVENT_NAME}" != "workflow_dispatch" && "${GITHUB_REF_NAME}" != "v${version}" ]]; then
