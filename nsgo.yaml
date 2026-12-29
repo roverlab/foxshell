@@ -12,7 +12,8 @@ release:
 
 updates:
   key: /mLOWtyQYzllL97fxRCZYkgFMnuEces4tRD56ho6Kjo=
-  feed: https://github.com/roverlab/foxshell/releases/latest/download/nsgo-update.yaml
+  # 更新清单的基础目录；NSGo 会在其后自动追加 nsgo-update.yaml。
+  feed: https://github.com/roverlab/foxshell/releases/latest/download/
   automatic: true
   automatic_downloads: false
   interval: 24h
