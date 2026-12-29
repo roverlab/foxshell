@@ -54,23 +54,6 @@ function openLocalDataDir() {
   }
 }
 
-function InfoRow(props: { label: string; value: string; mono?: boolean; last?: boolean }) {
-  return (
-    <Row label={props.label} last={props.last} compact>
-      <Text
-        style={{
-          fontFamily: props.mono ? FONT_MONO : FONT_UI,
-          fontSize: FS.sm,
-          lineHeight: 18,
-          color: C.text,
-        }}
-      >
-        {props.value}
-      </Text>
-    </Row>
-  );
-}
-
 export function AboutPage() {
   return (
     <View testID="about-page" style={{ paddingBottom: 28, flexDirection: "column" }}>
@@ -110,54 +93,34 @@ export function AboutPage() {
 
       <SectionLabel label="应用信息" style={SECTION_CAPTION} />
       <Card>
-        <InfoRow label="应用名称" value="FoxShell" />
-        <InfoRow label="版本" value={`v${APP_VERSION}`} mono />
-        <Row label="更新" compact testID="about-update-row">
-          <Text
-            testID="about-update-status"
-            style={{
-              numberOfLines: 1,
-              textOverflow: "ellipsis",
-              fontFamily: FONT_UI,
-              fontSize: FS.sm,
-              lineHeight: 18,
-              color: C.textMuted,
-            }}
-          >
-            {updateStatusText()}
-          </Text>
-          <View style={{ marginLeft: 10 }}>
-            <UiButton
-              testID="about-check-update"
-              label="检查更新"
-              icon="refresh-cw"
-              size="sm"
-              variant="secondary"
-              onPress={() => checkForUpdate()}
-            />
-          </View>
+        <Row label="应用名称" compact>
+          <Text style={{ fontFamily: FONT_UI, fontSize: FS.sm, lineHeight: 18, color: C.text }}>FoxShell</Text>
+        </Row>
+        <Row
+          label={`版本 v${APP_VERSION}`}
+          desc={updateStatusText()}
+          descTestID="about-update-status"
+          testID="about-version-row"
+          compact
+        >
+          <UiButton
+            testID="about-check-update"
+            label="检查更新"
+            icon="refresh-cw"
+            size="sm"
+            variant="secondary"
+            onPress={() => checkForUpdate()}
+          />
         </Row>
         <Row label="本地数据目录" last compact testID="about-data-dir-row">
-          <Text
-            style={{
-              fontFamily: FONT_MONO,
-              fontSize: FS.sm,
-              lineHeight: 18,
-              color: C.text,
-            }}
-          >
-            {"<配置目录>/foxshell"}
-          </Text>
-          <View style={{ marginLeft: 10 }}>
-            <UiButton
-              testID="about-open-data-dir"
-              label="打开"
-              icon="folder"
-              size="sm"
-              variant="secondary"
-              onPress={openLocalDataDir}
-            />
-          </View>
+          <UiButton
+            testID="about-open-data-dir"
+            label="打开"
+            icon="folder"
+            size="sm"
+            variant="secondary"
+            onPress={openLocalDataDir}
+          />
         </Row>
       </Card>
 

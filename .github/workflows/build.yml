@@ -2,11 +2,10 @@ name: Build and Release
 
 on:
   push:
-    branches: [main]
-    tags: ["v*"]
-  pull_request:
-    branches: [main]
-  workflow_dispatch:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+      - 'v[0-9]+.[0-9]+.[0-9]+-[0-9A-Za-z.-]+'
+      - 'v[0-9]+.[0-9]+.[0-9]+.[0-9A-Za-z.-]+'
 
 permissions:
   contents: write
@@ -56,13 +55,9 @@ jobs:
             echo "Invalid backend/VERSION value: ${version:-<empty>}" >&2
             exit 1
           fi
-          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
-            # The tag must name the version frozen in the resource. The release
-            # commit therefore changes only backend/VERSION.
-            if [ "${GITHUB_REF_NAME}" != "v${version}" ]; then
-              echo "Release tag ${GITHUB_REF_NAME} does not match backend/VERSION (v${version})" >&2
-              exit 1
-            fi
+          if [ "${GITHUB_REF_NAME}" != "v${version}" ]; then
+            echo "Release tag ${GITHUB_REF_NAME} does not match backend/VERSION (v${version})" >&2
+            exit 1
           fi
           # nsgo.yaml still carries the version for NSGo packaging metadata.
           # Stamp it from the resource for this build so release commits never
@@ -81,8 +76,7 @@ jobs:
 
       - name: Build NSGo package
         env:
-          # 有该 Secret 时 NSGo 会为产物签名；缺少时仍允许普通分支构建，
-          # 但下面的 Release 任务会在发布前明确拒绝生成未签名的更新清单。
+          # 缺少签名密钥时，Release 任务会在发布前拒绝生成未签名的更新清单。
           NSGO_UPDATES_KEY: ${{ secrets.NSGO_UPDATES_KEY }}
         run: go tool nsgo build -target "${{ matrix.nsgo_target }}"
 

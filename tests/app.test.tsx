@@ -3517,6 +3517,7 @@ test("About opens the local data directory with the Open button", async () => {
   await app.waitFor("id:ai-config-dialog");
   await app.press("id:ai-tab-about");
   await app.waitFor("id:about-page");
+  expect(hasText(app, "<配置目录>/foxshell")).toBe(false);
   await app.press("id:about-open-data-dir");
   await app.wait(100);
   expect(hasText(app, "无法打开本地数据目录")).toBe(false);
@@ -3530,7 +3531,8 @@ test("About checks for updates through the NSGo built-in updater", async () => {
   await app.waitFor("id:ai-config-dialog");
   await app.press("id:ai-tab-about");
   await app.waitFor("id:about-page");
-  await app.waitFor("id:about-update-row");
+  await app.waitFor("id:about-version-row");
+  expect(app.shows("id:about-update-row")).toBe(false);
   expect(app.shows("id:about-update-status")).toBe(true);
 
   await app.press("id:about-check-update");
