@@ -1,6 +1,6 @@
 // Command foxshell is an NSGo app written in TSX. The Go backend lives in
 // backend/ and registers its functions on import; the interface lives in ui/
-// with ui/App.tsx as its entry. nsgo dev and nsgo build compile the TSX ahead;
+// with App.tsx as its entry. nsgo dev and nsgo build compile the TSX ahead;
 // go run and go test compile it as it starts.
 package main
 
@@ -18,7 +18,7 @@ import (
 	"github.com/nsgo-dev/nsgo/icons/lucide"
 )
 
-//go:embed ui nsgo.yaml
+//go:embed App.tsx ui nsgo.yaml
 var src embed.FS
 
 // 随应用嵌入的狐狸品牌标识：透明底矢量图，填充为 currentColor，
@@ -28,7 +28,7 @@ var src embed.FS
 var foxMarkSVG []byte
 
 // Root is the app: what App.tsx mounts.
-var Root = compiler.App(src, "ui/App.tsx")
+var Root = compiler.App(src, "App.tsx")
 
 // init bridges the few desktop-window calls the TSX surface does not expose
 // yet, so the app can draw its own caption buttons, and registers the Lucide

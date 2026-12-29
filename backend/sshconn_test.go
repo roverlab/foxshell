@@ -396,6 +396,49 @@ func TestTerminalComponent(t *testing.T) {
 	}
 }
 
+func TestTerminalEnterKeepsOutput(t *testing.T) {
+	r, out := io.Pipe()
+	s := &terminalSession{PipeReader: r, done: make(chan struct{})}
+	term, err := bterm.New(bterm.Options{Conn: s})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer term.Close()
+	defer out.Close()
+	s.attachTerm(term)
+	go func() {
+		// A saved cursor in the login banner must not be restored on disconnect.
+		io.WriteString(out, "Linux server\x1b7 Debian x86_64\r\n\r\nWelcome to the server\r\n\r\nLast login: yesterday\r\nroot@server:~# ")
+		if s.waitForEnter(out, "Session disconnected") {
+			io.WriteString(out, "new login\r\n")
+		}
+	}()
+	waitText := func(want string) {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for !strings.Contains(term.Text(), want) {
+			if time.Now().After(deadline) {
+				t.Fatalf("missing %q in %q", want, term.Text())
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	waitText("[Press Enter to reconnect]")
+	if !strings.Contains(term.Text(), "root@server:~#\n[Session disconnected]\n[Press Enter to reconnect]") {
+		t.Fatalf("disconnect should follow the prompt on separate lines: %q", term.Text())
+	}
+	term.SendKey("enter")
+	waitText("new login")
+	text := term.Text()
+	for _, line := range []string{"Linux server Debian x86_64", "Welcome to the server", "Last login: yesterday", "root@server:~#", "[Session disconnected]", "[Press Enter to reconnect]", "[Reconnecting…]", "new login"} {
+		_, rest, ok := strings.Cut(text, line)
+		if !ok {
+			t.Fatalf("expected %q in order: %q", line, term.Text())
+		}
+		text = rest
+	}
+}
+
 func TestTerminalSizeChangeEvent(t *testing.T) {
 	srv := startTestShell(t, "tester", "s3cret")
 

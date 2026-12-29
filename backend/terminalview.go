@@ -3,6 +3,7 @@ package backend
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"runtime"
 	"strconv"
@@ -49,12 +50,13 @@ type Terminal struct {
 }
 
 type terminalSession struct {
-	mu       sync.Mutex
-	closed   bool
-	conn     *sshConn
-	term     *bterm.Terminal
-	aiKey    string
-	aiHandle *aiShellHandle
+	*io.PipeReader
+	mu     sync.Mutex
+	closed bool
+	conn   *sshConn
+	term   *bterm.Terminal
+	retry  chan struct{}
+	done   chan struct{}
 }
 
 func (s *terminalSession) isClosed() bool {
@@ -63,40 +65,43 @@ func (s *terminalSession) isClosed() bool {
 	return s.closed
 }
 
-// attachConn stores c unless the component has already been disposed, in
-// which case c is closed and false is returned.
-func (s *terminalSession) attachConn(c *sshConn) bool {
+// Keep the emulator and scrollback alive across SSH EOF. Only the focused
+// terminal's input stream can acknowledge a disconnect, never a global key.
+func (s *terminalSession) Write(p []byte) (int, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
-		_ = c.Close()
-		return false
+	c := s.conn
+	if s.retry != nil && len(p) == 1 && (p[0] == '\r' || p[0] == '\n') {
+		close(s.retry)
+		s.retry = nil
 	}
-	s.conn = c
-	return true
+	s.mu.Unlock()
+	if c != nil {
+		// A write error must not stop the emulator's input queue permanently.
+		if _, err := c.Write(p); err != nil {
+			_ = c.Close()
+		}
+	}
+	return len(p), nil
+}
+
+func (s *terminalSession) Resize(cols, rows int) error {
+	s.mu.Lock()
+	c := s.conn
+	s.mu.Unlock()
+	if c != nil {
+		return c.Resize(cols, rows)
+	}
+	return nil
 }
 
 func (s *terminalSession) attachTerm(t *bterm.Terminal) bool {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.closed {
+		s.mu.Unlock()
 		_ = t.Close()
 		return false
 	}
 	s.term = t
-	return true
-}
-
-// attachAIShell registers the connected SSH client for the AI assistant. If
-// the terminal was already disposed, the handle is unregistered immediately.
-func (s *terminalSession) attachAIShell(key string, conn *sshConn, host string, port int, username string) bool {
-	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
-		return false
-	}
-	s.aiKey = key
-	s.aiHandle = registerAIShell(key, conn, host, port, username)
 	s.mu.Unlock()
 	return true
 }
@@ -107,22 +112,42 @@ func (s *terminalSession) getTerm() *bterm.Terminal {
 	return s.term
 }
 
-func (s *terminalSession) close() {
+func (s *terminalSession) Close() error {
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
-		return
+		return nil
 	}
 	s.closed = true
-	t, c := s.term, s.conn
-	aiKey, aiHandle := s.aiKey, s.aiHandle
+	close(s.done)
+	c := s.conn
 	s.mu.Unlock()
-	unregisterAIShell(aiKey, aiHandle)
-	if t != nil {
-		_ = t.Close()
-	}
+	_ = s.PipeReader.Close()
 	if c != nil {
 		_ = c.Close()
+	}
+	return nil
+}
+
+func (s *terminalSession) waitForEnter(out io.Writer, reason string) bool {
+	// Cancel any partial escape sequence and let the reader consume the last
+	// SSH output. DECRST 1049 also restores a saved cursor on the main screen.
+	io.WriteString(out, "\x18")
+	if s.getTerm().AltScreen() {
+		io.WriteString(out, "\x1b[?1049l")
+	}
+	io.WriteString(out, "\x1b[?25h\x1b[0m\r\n\x1b[91m["+reason+"]\x1b[0m\r\n")
+	retry := make(chan struct{})
+	s.mu.Lock()
+	s.retry = retry
+	s.mu.Unlock()
+	io.WriteString(out, "\x1b[93m[Press Enter to reconnect]\x1b[0m\r\n")
+	select {
+	case <-s.done:
+		return false
+	case <-retry:
+		io.WriteString(out, "\r\n\x1b[96m[Reconnecting…]\x1b[0m\r\n")
+		return !s.isClosed()
 	}
 }
 
@@ -209,13 +234,22 @@ func (t Terminal) Render(cx *core.Scope) core.Node {
 
 	status := core.NewSignal(cx, initialStatus)
 	message := core.NewSignal(cx, initialMessage)
-	sess := &terminalSession{}
-	cx.Cleanup(sess.close)
+	r, out := io.Pipe()
+	sess := &terminalSession{PipeReader: r, done: make(chan struct{})}
+	cx.Cleanup(func() {
+		_ = sess.Close()
+		if term := sess.getTerm(); term != nil {
+			_ = term.Close()
+		}
+	})
 
 	if initialStatus == "connecting" {
-		password := t.Password
+		dial := func() (*sshConn, error) {
+			return dialSSH(host, port, username, t.Password, t.PrivateKey, t.KeyPassphrase, 15*time.Second)
+		}
 		go func() {
-			conn, err := dialSSH(host, port, username, password, t.PrivateKey, t.KeyPassphrase, 15*time.Second)
+			defer out.Close()
+			conn, err := dial()
 			if err != nil {
 				if sess.isClosed() {
 					return
@@ -229,10 +263,11 @@ func (t Terminal) Render(cx *core.Scope) core.Node {
 				})
 				return
 			}
-			if !sess.attachConn(conn) {
+			if sess.isClosed() {
+				_ = conn.Close()
 				return
 			}
-			term, err := bterm.New(bterm.Options{Conn: conn})
+			term, err := bterm.New(bterm.Options{Conn: sess})
 			if err != nil {
 				_ = conn.Close()
 				if sess.isClosed() {
@@ -248,28 +283,52 @@ func (t Terminal) Render(cx *core.Scope) core.Node {
 				return
 			}
 			if !sess.attachTerm(term) {
+				_ = conn.Close()
 				return
 			}
-			if !sess.attachAIShell(tabKey, conn, host, port, username) {
-				return
-			}
-			cx.Post(func() {
+			for {
+				sess.mu.Lock()
+				if sess.closed {
+					sess.mu.Unlock()
+					_ = conn.Close()
+					return
+				}
+				sess.conn = conn
+				sess.mu.Unlock()
+				_ = conn.Resize(term.Size())
+				handle := registerAIShell(tabKey, conn, host, port, username)
+				cx.Post(func() {
+					if !sess.isClosed() {
+						status.Set("ready")
+						if onReady != nil {
+							onReady()
+						}
+					}
+				})
+				_, _ = io.Copy(out, conn)
+				unregisterAIShell(tabKey, handle)
+				sess.mu.Lock()
+				sess.conn = nil
+				sess.mu.Unlock()
+				_ = conn.Close()
 				if sess.isClosed() {
 					return
 				}
-				status.Set("ready")
-				if onReady != nil {
-					onReady()
-				}
-			})
-			if t.OnDisconnected != nil {
-				<-term.Done()
-				if !sess.isClosed() {
-					cx.Post(func() {
-						if !sess.isClosed() {
-							t.OnDisconnected()
-						}
-					})
+				cx.Post(func() {
+					if !sess.isClosed() && t.OnDisconnected != nil {
+						t.OnDisconnected()
+					}
+				})
+				reason := "Session disconnected"
+				for {
+					if !sess.waitForEnter(out, reason) {
+						return
+					}
+					conn, err = dial()
+					if err == nil {
+						break
+					}
+					reason = "Reconnection failed"
 				}
 			}
 		}()

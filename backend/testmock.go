@@ -93,12 +93,27 @@ func init() {
 	startMockWebDAV(mockWebDAVAddr)
 	startMockS3(mockS3Addr)
 	tsx.RegisterFunctions("xshell", map[string]any{
+		"testDropSSH": func(id string) {
+			aiShellsMu.Lock()
+			h := aiShells[id]
+			aiShellsMu.Unlock()
+			if h != nil {
+				_ = h.conn.client.Close()
+			}
+		},
 		"testSftpLocalDir":       func() string { return mockLocalFixtureDir },
 		"testAIOpenCodeSessions": testAIOpenCodeSessions,
 		"testAIChatModels":       testAIChatModels,
 		"testWebDAVURL":          func() string { return "http://" + mockWebDAVAddr + "/dav/" },
 		"testS3Endpoint":         func() string { return "http://" + mockS3Addr },
 		"testSetSftpDelayMs":     func(ms int) { sftpTestDelayMs.Store(int64(ms)) },
+		"testSetPickDirectoryResult": func(dir string) {
+			if dir == "" {
+				setPickDirectoryOverride(nil)
+				return
+			}
+			setPickDirectoryOverride(func() (string, error) { return dir, nil })
+		},
 	})
 }
 
@@ -139,6 +154,9 @@ func prepareMockLocalFixture() string {
 	writeMockFixture(root, "upload-me.txt", "local fixture content\n")
 	writeMockFixture(root, "bg-upload.txt", "background transfer fixture\n")
 	if err := os.MkdirAll(filepath.Join(root, "downloads"), 0o755); err != nil {
+		return ""
+	}
+	if err := os.MkdirAll(filepath.Join(root, "picked"), 0o755); err != nil {
 		return ""
 	}
 	return root

@@ -49,6 +49,6 @@ build:
 # runs its *.test.tsx in nsgo test.
 plugins:
   github.com/nsgo-dev/nsgo-tsx/cmd/nsgo-tsx:
-    # Tooling (check/types) reads this root setting; the runtime bundler
-    # resolves the same theme through the adjacent ui/nsgo.yaml.
+    # Keep this manifest beside App.tsx. A nested manifest would exclude
+    # the UI directory from the native test bundle as a separate project.
     theme: ui/nsgo-theme.yaml

@@ -40,6 +40,68 @@ func findEntry(listing DirListing, name string) (FileEntry, bool) {
 	return FileEntry{}, false
 }
 
+func TestSFTPReconnectOnOperation(t *testing.T) {
+	root := t.TempDir()
+	writeTestFile(t, filepath.Join(root, "docs", "a.txt"), "old")
+	srv := startTestShell(t, "tester", "s3cret")
+	srv.mu.Lock()
+	srv.root = root
+	srv.mu.Unlock()
+	ctx := context.Background()
+	res, err := sftpOpen(ctx, "127.0.0.1", srv.port(), "tester", "s3cret", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := res.ConnID
+	defer sftpClose(id)
+	drop := func() {
+		t.Helper()
+		s, err := lookupSftp(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = s.client.Close()
+		_ = s.sc.Wait()
+		if current, _ := lookupSftp(id); current != s {
+			t.Fatal("unexpected idle reconnect")
+		}
+	}
+	drop()
+	list, err := sftpList(ctx, id, "docs")
+	if err != nil || len(list.Entries) != 1 {
+		t.Fatalf("list: %+v %v", list, err)
+	}
+	file := list.Entries[0].Path
+	drop()
+	if _, err := sftpWriteText(ctx, id, file, "new"); err != nil {
+		t.Fatal(err)
+	}
+	drop()
+	if text, err := sftpReadText(ctx, id, file); err != nil || text.Content != "new" {
+		t.Fatalf("read: %+v %v", text, err)
+	}
+	drop()
+	local := t.TempDir()
+	if _, err := sftpDownload(ctx, id, file, local); err != nil {
+		t.Fatal(err)
+	}
+	drop()
+	if err := sftpDelete(ctx, id, file); err != nil {
+		t.Fatal(err)
+	}
+	drop()
+	if _, err := sftpUpload(ctx, id, filepath.Join(local, "a.txt"), list.Path); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := lookupSftp(id)
+	if _, err := sftpList(ctx, id, "missing"); err == nil {
+		t.Fatal("missing directory succeeded")
+	}
+	if after, _ := lookupSftp(id); after != before {
+		t.Fatal("reconnected on ordinary file error")
+	}
+}
+
 func TestSFTPBrowseUploadDownload(t *testing.T) {
 	remoteRoot := t.TempDir()
 	writeTestFile(t, filepath.Join(remoteRoot, "hello.txt"), "hello sftp")

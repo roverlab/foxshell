@@ -286,6 +286,7 @@ function GroupRow(props: {
       {/* 只有箭头负责展开/收拢；点击分组名称或数量选中该分组。 */}
       <View
         testID={`tree-toggle-g:${group()}`}
+        delayLongPress={350}
         accessibilityLabel={isCollapsed() ? `展开分组 ${group()}` : `收起分组 ${group()}`}
         onPress={() => props.onToggle(group())}
         onLongPress={() => {
@@ -489,7 +490,6 @@ function SessionRow(props: {
   onDrop: (x: AnimatedValue, dy: number) => Promise<void>;
   onSelect: (id: string) => void;
   onOpenSession: (s: Session) => void;
-  onOpenFileSession: (s: Session) => void;
   onEditSession: (s: Session) => void;
   onDuplicateSession: (s: Session) => void;
   onDeleteSession: (s: Session) => void;
@@ -608,15 +608,6 @@ function SessionRow(props: {
           if (s) props.onOpenSession(s);
         }}
       />
-      <MenuItem
-        testID="session-menu-open-file"
-        text="打开文件"
-        icon="folder"
-        onSelect={() => {
-          const s = session();
-          if (s) props.onOpenFileSession(s);
-        }}
-      />
       <MenuSeparator />
       <MenuItem
         testID="session-menu-edit"
@@ -726,7 +717,6 @@ export function Sidebar(props: {
   onSelect: (id: string) => void;
   onSelectGroup: (group: string) => void;
   onOpenSession: (s: Session) => void;
-  onOpenFileSession: (s: Session) => void;
   onNewSession: () => void;
   onEditSession: (s: Session) => void;
   onDuplicateSession: (s: Session) => void;
@@ -1119,7 +1109,6 @@ export function Sidebar(props: {
                     onDrop={(x, dy) => dropSession(row.sessionId ?? "", x, dy)}
                     onSelect={props.onSelect}
                     onOpenSession={props.onOpenSession}
-                    onOpenFileSession={props.onOpenFileSession}
                     onEditSession={props.onEditSession}
                     onDuplicateSession={props.onDuplicateSession}
                     onDeleteSession={props.onDeleteSession}

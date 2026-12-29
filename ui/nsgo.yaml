@@ -1,7 +1,0 @@
-# nsgo-tsx bundles the app with the setting file beside its TSX entry
-# (ui/App.tsx); the project manifest stays at the repository root. Point the
-# bundler at the shared neutral theme so built-in controls (Select, menus,
-# checkboxes, focus rings) use the same palette as ui/theme.ts.
-plugins:
-  github.com/nsgo-dev/nsgo-tsx/cmd/nsgo-tsx:
-    theme: nsgo-theme.yaml

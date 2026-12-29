@@ -261,6 +261,15 @@ function samePath(a: string, b: string): boolean {
   return norm(a) === norm(b);
 }
 
+// A directory listing shows a leading ".." row for its parent directory,
+// except at a filesystem root where no parent exists.
+function withParentEntry(listing: DirListing | null): FileEntry[] {
+  const entries = listing?.entries ?? [];
+  const parent = listing?.parent ?? "";
+  if (!parent) return entries;
+  return [{ name: "..", path: parent, size: 0, isDir: true, isLink: false, modified: "" }, ...entries];
+}
+
 // ---- Building blocks ------------------------------------------------------
 
 function FileRow(props: {
@@ -376,6 +385,7 @@ function FileRow(props: {
 // click and open (directories: enter, files: edit) on a double click.
 function FileTable(props: {
   entries: () => FileEntry[];
+  isEmpty?: () => boolean;
   selected: () => string;
   onSelect: (name: string) => void;
   onOpen: (e: FileEntry) => void;
@@ -416,7 +426,7 @@ function FileTable(props: {
                   selected={() => props.selected() === name()}
                   onSelect={() => props.onSelect(name())}
                   onOpen={(e) => props.onOpen(e)}
-                  menu={props.menu}
+                  menu={name() === ".." ? undefined : props.menu}
                   menuOpen={() => {
                     const cur = props.menuState ? props.menuState() : null;
                     return !!cur && cur.pane === props.testPrefix && cur.name === name();
@@ -429,7 +439,7 @@ function FileTable(props: {
               );
             }}
           </Each>
-          {props.entries().length === 0 ? (
+          {(props.isEmpty ? props.isEmpty() : props.entries().length === 0) ? (
             <View style={{ alignItems: "center", justifyContent: "center", paddingTop: 30, paddingBottom: 24, gap: 8 }}>
               <IconTile icon="folder" size={28} iconSize={14} tone="neutral" />
               <Text style={{ fontFamily: FONT_UI, fontSize: 12, lineHeight: 16, color: C.textMuted }}>
@@ -477,13 +487,10 @@ function PaneHead(props: {
   label: string;
   loading?: () => boolean;
   pathTestID: string;
-  upTestID: string;
-  upLabel: string;
   refreshTestID: string;
   refreshLabel: string;
   path: () => string;
   onPathChange: (v: string) => void;
-  onUp: () => void;
   onGo: () => void;
   onRefresh: () => void;
 }) {
@@ -515,15 +522,6 @@ function PaneHead(props: {
       >
         {props.label}
       </Text>
-      <UiIconButton
-        testID={props.upTestID}
-        label={props.upLabel}
-        icon="chevron-up"
-        size={26}
-        iconSize={14}
-        radius={R.md}
-        onPress={props.onUp}
-      />
       <FieldBox height={28} style={{ paddingLeft: 8, paddingRight: 8 }}>
         <View style={{ width: 13, height: 13, marginRight: 5 }}>
           <Icon name="folder" size={13} color={C.textMuted} />
@@ -648,8 +646,8 @@ export function SftpWorkspace(props: {
     if (l.path) props.onDirChange?.(l.path);
   };
 
-  const remoteEntries = computed(() => remote()?.entries ?? []);
-  const localEntries = computed(() => local()?.entries ?? []);
+  const remoteEntries = computed(() => withParentEntry(remote()));
+  const localEntries = computed(() => withParentEntry(local()));
 
   const loadRemote = async (dir: string) => {
     if (remoteState() !== "ready" || connID === "") return;
@@ -1119,17 +1117,10 @@ export function SftpWorkspace(props: {
         label="远程文件"
         loading={remoteLoading}
         pathTestID="sftp-remote-path"
-        upTestID="sftp-remote-up"
-        upLabel="返回上一级远程目录"
         refreshTestID="sftp-remote-refresh"
         refreshLabel="刷新远程文件列表"
         path={remotePath}
         onPathChange={remotePath.set}
-        onUp={() => {
-          if (remoteState() !== "ready") return;
-          const p = remote()?.parent;
-          if (p) void loadRemote(p);
-        }}
         onGo={() => {
           if (remoteState() !== "ready") return;
           void loadRemote(remotePath().trim());
@@ -1164,6 +1155,7 @@ export function SftpWorkspace(props: {
       ) : (
         <FileTable
           entries={remoteEntries}
+          isEmpty={() => (remote()?.entries ?? []).length === 0}
           selected={remoteSel}
           onSelect={remoteSel.set}
           onOpen={(e) => {
@@ -1178,12 +1170,14 @@ export function SftpWorkspace(props: {
                 icon="download"
                 onSelect={() => void downloadEntry(entry())}
               />
-              <MenuItem
-                testID="sftp-remote-menu-download-to"
-                text="下载到…"
-                icon="download"
-                onSelect={() => void downloadToPicked(entry())}
-              />
+              {localShown() ? (
+                <MenuItem
+                  testID="sftp-remote-menu-download-to"
+                  text="下载到…"
+                  icon="download"
+                  onSelect={() => void downloadToPicked(entry())}
+                />
+              ) : null}
               <MenuItem
                 testID="sftp-remote-menu-edit"
                 text="编辑"
@@ -1299,16 +1293,10 @@ export function SftpWorkspace(props: {
             <PaneHead
               label="本地文件"
               pathTestID="sftp-local-path"
-              upTestID="sftp-local-up"
-              upLabel="返回上一级本地目录"
               refreshTestID="sftp-local-refresh"
               refreshLabel="刷新本地文件列表"
               path={localPath}
               onPathChange={localPath.set}
-              onUp={() => {
-                const p = local()?.parent;
-                if (p) loadLocal(p);
-              }}
               onGo={() => loadLocal(localPath().trim())}
               onRefresh={() => refreshSide("local")}
             />
@@ -1319,6 +1307,7 @@ export function SftpWorkspace(props: {
             ) : null}
             <FileTable
               entries={localEntries}
+              isEmpty={() => (local()?.entries ?? []).length === 0}
               selected={localSel}
               onSelect={localSel.set}
               onOpen={(e) => {

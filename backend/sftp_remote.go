@@ -53,7 +53,7 @@ func sftpReadText(ctx context.Context, connID, remotePath string) (SftpTextFile,
 	if err != nil {
 		return SftpTextFile{}, err
 	}
-	info, err := sess.sc.Stat(target)
+	sess, info, err := sftpFirst(ctx, connID, sess, func(s *sftpSession) (os.FileInfo, error) { return s.sc.Stat(target) })
 	if err != nil {
 		return SftpTextFile{}, fmt.Errorf("无法读取远程文件 %s：%v", target, err)
 	}
@@ -104,7 +104,7 @@ func sftpWriteText(ctx context.Context, connID, remotePath, content string) (int
 	if len(content) > maxRemoteTextBytes {
 		return 0, errors.New("保存内容超过在线编辑上限（1 MB），未写入远程文件。")
 	}
-	info, err := sess.sc.Stat(target)
+	sess, info, err := sftpFirst(ctx, connID, sess, func(s *sftpSession) (os.FileInfo, error) { return s.sc.Stat(target) })
 	if err != nil {
 		return 0, fmt.Errorf("无法读取远程文件 %s：%v", target, err)
 	}
@@ -144,9 +144,12 @@ func sftpDelete(ctx context.Context, connID, remotePath string) error {
 	if target == "/" || target == sess.home {
 		return errors.New("不能删除远程根目录或当前用户的主目录。")
 	}
-	info, err := sess.sc.Lstat(target)
+	sess, info, err := sftpFirst(ctx, connID, sess, func(s *sftpSession) (os.FileInfo, error) { return s.sc.Lstat(target) })
 	if err != nil {
 		return fmt.Errorf("无法访问远程路径 %s：%v", target, err)
+	}
+	if target == sess.home {
+		return errors.New("不能删除远程根目录或当前用户的主目录。")
 	}
 	if err := removeRemoteEntry(ctx, sess.sc, target, info); err != nil {
 		return err

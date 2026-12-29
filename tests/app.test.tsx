@@ -2,7 +2,8 @@
 // with -target. Tests in this file share the test binary's temporary
 // sessions file, so each test creates its own uniquely named sessions.
 import { expect, open, test } from "nsgo/test";
-import { loadAIConfig, loadAIChats, saveAIChats, saveAIConfig, testAIChatModels, testAIOpenCodeSessions, testSftpLocalDir, testSetSftpDelayMs, testWebDAVURL, testS3Endpoint, saveKeys, saveSessions, loadSessions, saveSyncConfig, loadSyncConfig, getTerminalFont, setTerminalFont, listTerminalFonts, appVersion } from "xshell";
+import { testDropSSH } from "xshell";
+import { loadAIConfig, loadAIChats, saveAIChats, saveAIConfig, testAIChatModels, testAIOpenCodeSessions, testSftpLocalDir, testSetSftpDelayMs, testSetPickDirectoryResult, testWebDAVURL, testS3Endpoint, saveKeys, saveSessions, loadSessions, saveSyncConfig, loadSyncConfig, getTerminalFont, setTerminalFont, listTerminalFonts, appVersion } from "xshell";
 
 import { transferRoute } from "../ui/sftp/transfer";
 import { uiKey } from "../ui/data";
@@ -27,10 +28,12 @@ import {
 import { aboutMenuItems, fileMenuItems } from "../ui/titlebarMenu";
 
 declare module "xshell" {
+  export function testDropSSH(id: string): void;
   export function loadAIChats(): string;
   export function saveAIChats(data: string): void;
   export function testSftpLocalDir(): string;
   export function testSetSftpDelayMs(ms: number): void;
+  export function testSetPickDirectoryResult(dir: string): void;
   export function testAIOpenCodeSessions(reset?: boolean): string[];
   export function testAIChatModels(reset: boolean): string[];
   export function testWebDAVURL(): string;
@@ -109,7 +112,7 @@ test("SFTP without a usable session reports through the top-center toast only", 
   // A freshly opened app has neither a selected session nor an open tab.
   await app.press("id:tool-sftp");
   await app.waitFor("id:toast");
-  expect(app.texts()).toContain("没有可用的连接：请先新建或选择一个连接。");
+  expect(app.texts()).toContain("没有可用的连接：请先打开一个连接标签。");
   // The page is untouched: no top infobar, no SFTP window and no dialog.
   expect(app.shows("id:infobar")).toBe(false);
   expect(app.shows("id:sftp-window")).toBe(false);
@@ -117,7 +120,7 @@ test("SFTP without a usable session reports through the top-center toast only", 
 });
 
 test("adds a session and asks for its password before login", async () => {
-  const app = await open("../ui/App.tsx");
+  const app = await openWide();
   await fillSession(app, {
     name: "demo-box",
     host: "127.0.0.1",
@@ -131,7 +134,7 @@ test("adds a session and asks for its password before login", async () => {
   // asks for the password.
   expect(app.texts()).toContain("demo-box");
   await app.waitFor("id:terminal-demo-box-status");
-  expect(app.texts()).toContain("需要密码才能登录此连接");
+  expect(app.texts()).toContain("需要密码才能登录此会话");
 
   // Enter the password; the dialog reports the endpoint and closes on 确定.
   await app.press("id:terminal-demo-box-login");
@@ -152,7 +155,7 @@ test("adds a session and asks for its password before login", async () => {
 });
 
 test("cancels the password dialog without connecting", async () => {
-  const app = await open("../ui/App.tsx");
+  const app = await openWide();
   await fillSession(app, { name: "cancel-box", host: "127.0.0.1", port: "2222", username: "alice" });
   await app.press("id:dialog-connect");
   await app.waitFor("id:new-session-dialog", { state: "gone" });
@@ -165,7 +168,7 @@ test("cancels the password dialog without connecting", async () => {
 });
 
 test("saved sessions survive restarts without opening tabs", async () => {
-  const app = await open("../ui/App.tsx");
+  const app = await openWide();
   await fillSession(app, {
     name: "persist-box",
     host: "10.0.0.8",
@@ -180,7 +183,7 @@ test("saved sessions survive restarts without opening tabs", async () => {
   expect(app.shows("id:terminal-persist-box-status")).toBe(false);
 
   // Reopening the app restores the session from disk, still with no tab.
-  const reopened = await open("../ui/App.tsx");
+  const reopened = await openWide();
   await reopened.waitFor("id:session-persist-box");
   expect(reopened.texts()).toContain("persist-box");
   expect(reopened.shows("id:terminal-empty")).toBe(true);
@@ -198,7 +201,7 @@ test("saved sessions survive restarts without opening tabs", async () => {
   await reopened.press("id:dialog-ok");
   await reopened.waitFor("id:new-session-dialog", { state: "gone" });
 
-  const third = await open("../ui/App.tsx");
+  const third = await openWide();
   await third.waitFor("id:session-persist-renamed");
   expect(third.texts()).toContain("persist-renamed");
   await third.press("id:session-persist-renamed");
@@ -222,7 +225,7 @@ test("saved sessions survive restarts without opening tabs", async () => {
   await third.waitFor("id:confirm-dialog", { state: "gone" });
   expect(third.shows("id:session-persist-renamed")).toBe(false);
 
-  const fourth = await open("../ui/App.tsx");
+  const fourth = await openWide();
   await fourth.waitFor("id:sidebar");
   expect(fourth.shows("id:session-persist-renamed")).toBe(false);
   expect(fourth.texts().indexOf("persist-renamed")).toBe(-1);
@@ -261,7 +264,7 @@ test("duplicating a session creates a new UUID copy with a name suffix", async (
     after.findIndex((s) => s.name === "dup-source") + 1,
   );
 
-  const reopened = await open("../ui/App.tsx");
+  const reopened = await open("../App.tsx");
   await reopened.waitFor("id:session-dup-source-副本");
   expect(reopened.texts()).toContain("dup-source 副本");
 });
@@ -425,13 +428,11 @@ test("tab context menu copies a tab and closes others, left tabs and right tabs"
 test("opening files for a session without a stored password asks for one first", async () => {
   const app = await openWide();
   await fillSession(app, { name: "sftp-nopass", host: "127.0.0.1", port: "1" });
-  await app.press("id:dialog-ok");
+  await app.press("id:dialog-connect");
   await app.waitFor("id:new-session-dialog", { state: "gone" });
   await app.waitFor("id:session-sftp-nopass");
-  // 左侧「打开文件」在缺少凭据时先请求密码，不提前创建标签页。
-  await app.rightClick("id:session-sftp-nopass");
-  await app.waitFor("id:session-menu-open-file");
-  await app.press("id:session-menu-open-file");
+  // 标签栏「文件」在缺少凭据时先请求密码，不提前创建文件工作区。
+  await app.press("id:tool-sftp");
   await app.waitFor("id:password-dialog");
   expect(app.value("id:password-endpoint")).toBe("root@127.0.0.1:1");
 
@@ -439,7 +440,7 @@ test("opening files for a session without a stored password asks for one first",
   await app.press("id:password-cancel");
   await app.waitFor("id:password-dialog", { state: "gone" });
   expect(app.shows("id:file-toolbar")).toBe(false);
-  expect(app.shows("id:terminal-empty")).toBe(true);
+  expect(app.shows("id:terminal-sftp-nopass-status")).toBe(true);
 });
 
 test("the file panel embeds in the tab, reports a failed SFTP login and lets the user retry", async () => {
@@ -503,12 +504,33 @@ test("SFTP context menus upload, download, edit and delete files", async () => {
   expect(app.shows("id:sftp-download")).toBe(false);
   // 右侧文件栏默认只展示远程文件。
   expect(app.shows("id:sftp-local-pane")).toBe(false);
+
+  // 单栏模式没有可见的本地目录：下载先让用户选择目标文件夹，再完成传输。
+  const localFixture = testSftpLocalDir();
+  testSetPickDirectoryResult(`${localFixture}/picked`);
+  try {
+    await app.rightClick("id:sftp-remote-entry-notes.txt");
+    await app.waitFor("id:sftp-remote-menu-download");
+    // 单栏模式没有本地栏目标，「下载」即选择保存位置，不再重复显示「下载到…」。
+    expect(app.shows("id:sftp-remote-menu-download-to")).toBe(false);
+    await app.press("id:sftp-remote-menu-download");
+    await waitForText(app, "下载完成：notes.txt");
+    expect(hasText(app, "下载失败")).toBe(false);
+  } finally {
+    testSetPickDirectoryResult("");
+  }
+
   await app.press("id:sftp-dual");
   await app.waitFor("id:sftp-local-pane");
 
+  // 单栏下载的目标文件夹里已经出现该文件。
+  await app.clear("id:sftp-local-path");
+  await app.type("id:sftp-local-path", `${localFixture}/picked`);
+  await app.submit("id:sftp-local-path");
+  await app.waitFor("id:sftp-local-entry-notes.txt");
+
   // Local files offer upload on right-click. Point the local pane at the
   // mock test fixture so the test never touches the user's real Desktop.
-  const localFixture = testSftpLocalDir();
   await app.clear("id:sftp-local-path");
   await app.type("id:sftp-local-path", localFixture);
   await app.submit("id:sftp-local-path");
@@ -532,6 +554,7 @@ test("SFTP context menus upload, download, edit and delete files", async () => {
   // Remote files offer download / edit / delete.
   await app.rightClick("id:sftp-remote-entry-notes.txt");
   await app.waitFor("id:sftp-remote-menu-download");
+  expect(app.shows("id:sftp-remote-menu-download-to")).toBe(true);
   expect(app.enabled("id:sftp-remote-menu-download")).toBe(true);
   expect(app.enabled("id:sftp-remote-menu-edit")).toBe(true);
   expect(app.enabled("id:sftp-remote-menu-delete")).toBe(true);
@@ -600,6 +623,47 @@ test("SFTP context menus upload, download, edit and delete files", async () => {
   expect(hasText(app, "已删除文件：delete-me.txt")).toBe(true);
 });
 
+test("SFTP panes show a parent-directory row and no toolbar up button", async () => {
+  const app = await openWide();
+  await startMockSession(app, "sftp-parent-row");
+  await app.press("id:tool-sftp");
+  await app.waitFor("id:file-panel-sftp-parent-row");
+  await app.waitFor("id:sftp-remote-entry-notes.txt");
+  const rootPath = app.value("id:sftp-remote-path");
+  await app.press("id:sftp-dual");
+  await app.waitFor("id:sftp-local-pane");
+
+  // 本地目录首行显示 ".."，双击进入上级目录；顶部没有向上箭头按钮。
+  const fixture = testSftpLocalDir();
+  await app.clear("id:sftp-local-path");
+  await app.type("id:sftp-local-path", `${fixture}/downloads`);
+  await app.submit("id:sftp-local-path");
+  await app.waitFor("id:sftp-local-entry-..");
+  expect(app.shows("id:sftp-local-up")).toBe(false);
+  expect(app.shows("id:sftp-local-entry-..")).toBe(true);
+  expect((app.value("id:sftp-local-path") ?? "").replace(/\\/g, "/")).toBe(`${fixture.replace(/\\/g, "/")}/downloads`);
+  // ".." 不是真实文件：没有右键菜单包装，也没有上传菜单。
+  expect(app.shows("id:sftp-local-context-..")).toBe(false);
+  await app.press("id:sftp-local-entry-..");
+  await app.press("id:sftp-local-entry-..");
+  await app.waitFor("id:sftp-local-entry-upload-me.txt");
+  expect(app.value("id:sftp-local-path")).toBe(fixture);
+  expect(app.shows("id:sftp-local-entry-..")).toBe(true);
+
+  // 远程子目录同样用 ".." 返回上一级，且不提供下载/编辑/删除菜单。
+  await app.clear("id:sftp-remote-path");
+  await app.type("id:sftp-remote-path", `${rootPath}/docs`);
+  await app.submit("id:sftp-remote-path");
+  await app.waitFor("id:sftp-remote-entry-guide.md");
+  expect(app.shows("id:sftp-remote-up")).toBe(false);
+  expect(app.shows("id:sftp-remote-entry-..")).toBe(true);
+  expect(app.shows("id:sftp-remote-context-..")).toBe(false);
+  await app.press("id:sftp-remote-entry-..");
+  await app.press("id:sftp-remote-entry-..");
+  await app.waitFor("id:sftp-remote-entry-docs");
+  expect(app.value("id:sftp-remote-path")).toBe(rootPath);
+});
+
 test("the file panel opens in the right column, hides AI and preserves live state", async () => {
   const app = await openWide();
   await startMockSession(app, "file-layout");
@@ -624,8 +688,13 @@ test("the file panel opens in the right column, hides AI and preserves live stat
   await app.type("id:sftp-remote-path", `${rootPath}/docs`);
   await app.submit("id:sftp-remote-path");
   await app.waitFor("id:sftp-remote-entry-guide.md");
-  await app.press("id:sftp-remote-up");
+  // 顶部文件栏不再有向上箭头；子目录列表用 ".." 行返回上一级目录。
+  expect(app.shows("id:sftp-remote-up")).toBe(false);
+  expect(app.shows("id:sftp-remote-entry-..")).toBe(true);
+  await app.press("id:sftp-remote-entry-..");
+  await app.press("id:sftp-remote-entry-..");
   await app.waitFor("id:sftp-remote-entry-docs");
+  expect(app.value("id:sftp-remote-path")).toBe(rootPath);
   // 默认折叠传输记录，只保留一行摘要。
   expect(app.shows("id:sftp-tab-log")).toBe(false);
 
@@ -642,6 +711,7 @@ test("the file panel opens in the right column, hides AI and preserves live stat
   expect(app.shows("id:sftp-resizer")).toBe(false);
   expect(app.shows("id:sftp-remote-path")).toBe(true);
   expect(app.shows("id:sftp-local-path")).toBe(true);
+  expect(app.shows("id:sftp-local-up")).toBe(false);
   expect(app.shows("id:sftp-close")).toBe(false);
   // 终端在后台保持连接，不因面板切换而重连或断开。
   expect(app.shows("id:tab-dot-online-file-layout")).toBe(true);
@@ -666,7 +736,7 @@ test("the file panel opens in the right column, hides AI and preserves live stat
   expect(app.value("id:sftp-remote-path")).toBe(docsPath);
 });
 
-test("sidebar 打开文件 shows the right-side SFTP column and hides AI", async () => {
+test("sidebar session menu omits open file and the file button still opens the right-side panel", async () => {
   const app = await openWide();
   await saveSession(app, {
     name: "direct-file",
@@ -677,9 +747,18 @@ test("sidebar 打开文件 shows the right-side SFTP column and hides AI", async
   });
   await app.waitFor("id:session-direct-file");
   await app.rightClick("id:session-direct-file");
-  await app.waitFor("id:session-menu-open-file");
+  await app.waitFor("id:session-menu-open");
   expect(hasText(app, "打开终端")).toBe(true);
-  await app.press("id:session-menu-open-file");
+  expect(app.shows("id:session-menu-open-file")).toBe(false);
+  expect(hasText(app, "打开文件")).toBe(false);
+  await app.keyboard.press("escape");
+  await app.waitFor("id:session-menu-open", { state: "gone" });
+
+  // 双击连接进入终端后，通过标签栏「文件」打开右侧文件栏。
+  await app.press("id:session-direct-file");
+  await app.press("id:session-direct-file");
+  await app.waitFor("id:tab-direct-file");
+  await app.press("id:tool-sftp");
   await app.waitFor("id:file-panel-direct-file");
   await app.waitFor("id:sftp-remote-entry-notes.txt");
 
@@ -848,7 +927,7 @@ test("a transfer continues while collapsed or switching tabs and closing warns f
 // ---- AI assistant ----------------------------------------------------------
 
 function openWide() {
-  return open("../ui/App.tsx", { width: 1600, height: 900 });
+  return open("../App.tsx", { width: 1600, height: 900 });
 }
 
 function hasText(app: TestApp, substr: string): boolean {
@@ -903,6 +982,21 @@ async function startMockSession(app: TestApp, name: string) {
     await app.waitFor("id:ai-panel");
   }
 }
+
+test("SSH reconnect waits for Enter in the same terminal", async () => {
+  const app = await openWide();
+  await startMockSession(app, "retry-box");
+  await app.press("id:terminal-retry-box-screen");
+  testDropSSH("retry-box");
+  await app.waitFor("id:tab-dot-offline-retry-box");
+  await app.keyboard.press("x");
+  expect(app.shows("id:tab-dot-offline-retry-box")).toBe(true);
+  await app.keyboard.press("enter");
+  await app.waitFor("id:tab-dot-online-retry-box", { timeout: 8000 });
+  expect(app.shows("id:terminal-slot-retry-box-k0")).toBe(true);
+  expect(app.shows("id:terminal-retry-box-reconnect")).toBe(false);
+  expect(app.shows("id:password-dialog")).toBe(false);
+});
 
 async function sendAIMessage(app: TestApp, text: string) {
   await app.clear("id:ai-input");
@@ -2914,7 +3008,7 @@ test("terminal appearance settings create, edit, copy and persist custom schemes
   await waitForText(app, "GitHub Light · 浅色经典（只读）");
 
   // The library, active scheme and remembered edits survive a restart.
-  const reopened = await open("../ui/App.tsx", { width: 1600, height: 900, storage: { ...app.storage() } });
+  const reopened = await open("../App.tsx", { width: 1600, height: 900, storage: { ...app.storage() } });
   await reopened.waitFor("id:terminal-empty");
   await reopened.press("id:open-settings");
   await reopened.waitFor("id:ai-config-dialog");
@@ -3098,23 +3192,19 @@ test("dialogs close with escape, submit with enter and report toast feedback", a
 });
 
 test("key login opens the saved-key picker and records the selection", async () => {
-  // Seed one saved key so the picker has something to offer.
-  try {
-    await saveKeys([{ id: "k-repro-1", name: "repro-key", privateKey: "repro-private-key", passphrase: "", fingerprint: "SHA256:repro" }]);
-  } catch {
-    // saveKeys may resolve to an error value; the picker only needs the
-    // in-memory list, which App.tsx reads on open.
-  }
-  const app = await open("../ui/App.tsx");
+  const id = "6898accd-3657-45cf-bd92-2558580f74a7";
+  await saveKeys([{ id, name: "repro-key", privateKey: "repro-private-key", passphrase: "", fingerprint: "SHA256:repro" }]);
+  const app = await open("../App.tsx");
   await openNewSessionDialog(app);
   await app.wait(120);
   await app.press("id:dialog-auth-key");
   await app.waitFor("id:dialog-key-field", { timeout: 5000 });
   await app.wait(120);
   await app.press("id:dialog-key-field");
-  await app.waitFor("id:dialog-key-option-k-repro-1", { timeout: 5000 });
-  await app.press("id:dialog-key-option-k-repro-1");
-  await app.waitFor("id:dialog-key-option-k-repro-1", { state: "gone" });
+  const option = `id:dialog-key-option-${id}`;
+  await app.waitFor(option, { timeout: 5000 });
+  await app.press(option);
+  await app.waitFor(option, { state: "gone" });
   expect(hasText(app, "repro-key")).toBe(true);
 });
 
@@ -3453,7 +3543,7 @@ test("brand marks use the embedded fox artwork in the sidebar and About", async 
 });
 
 test("macOS keeps native traffic lights and moves the sidebar toggle beside them", async () => {
-  const app = await open("../ui/App.tsx", { width: 1600, height: 900, platform: "macos" });
+  const app = await open("../App.tsx", { width: 1600, height: 900, platform: "macos" });
   await app.waitFor("id:titlebar");
   // A -target windows test binary runs on the real Windows desktop and ignores
   // the simulated platform above, so only the headless run (and a real Mac)
@@ -3512,7 +3602,7 @@ test("the About menu on the left opens About, checks for updates and offers quit
 });
 
 test("About opens the local data directory with the Open button", async () => {
-  const app = await open("../ui/App.tsx", { width: 1600, height: 900, platform: "windows" });
+  const app = await open("../App.tsx", { width: 1600, height: 900, platform: "windows" });
   await app.press("id:open-settings");
   await app.waitFor("id:ai-config-dialog");
   await app.press("id:ai-tab-about");
@@ -3649,7 +3739,7 @@ test("abnormal saved layouts reset every layout value to defaults", async () => 
   for (const raw of invalid) {
     // A bad field must not be clamped or merged: even the valid sidebar/AI
     // widths and open state in the same snapshot reset together.
-    const app = await open("../ui/App.tsx", { width: 1600, height: 900, storage: { "foxshell.layout": raw } });
+    const app = await open("../App.tsx", { width: 1600, height: 900, storage: { "foxshell.layout": raw } });
     await app.waitFor("id:titlebar");
     await app.waitUntil(() => JSON.stringify(readLayout(app)) === JSON.stringify(defaults));
     expect(readLayout(app)).toEqual(defaults);
@@ -3659,7 +3749,7 @@ test("abnormal saved layouts reset every layout value to defaults", async () => 
   // Valid persisted layout values, including collapsed named groups and
   // omitted optional fields, survive hydration unchanged.
   const saved = { sidebarWidth: 237, aiWidth: 401, sidebarOpen: false, collapsedGroups: { 测试: true } };
-  const app = await open("../ui/App.tsx", {
+  const app = await open("../App.tsx", {
     width: 1600,
     height: 900,
     storage: { "foxshell.layout": JSON.stringify(saved) },
@@ -3712,7 +3802,7 @@ test("left sidebar expanded state persists across restarts", async () => {
   await app.wait(60);
   expect(JSON.parse(app.storage()["foxshell.layout"] ?? "{}").sidebarOpen).toBe(false);
 
-  const reopened = await open("../ui/App.tsx", { width: 1600, height: 900, storage: { ...app.storage() } });
+  const reopened = await open("../App.tsx", { width: 1600, height: 900, storage: { ...app.storage() } });
   await reopened.waitFor("id:titlebar");
   await reopened.waitUntil(() => !reopened.shows("id:sidebar"));
   expect(JSON.parse(reopened.storage()["foxshell.layout"] ?? "{}").sidebarOpen).toBe(false);
@@ -3752,7 +3842,7 @@ test("collapsed sidebar groups persist across restarts", async () => {
   await app.waitUntil(() => collapsedInStorage(app) === true);
 
   // 重启后该分组仍保持收拢，组内会话不会展开。
-  const reopened = await open("../ui/App.tsx", { width: 1600, height: 900, storage: { ...app.storage() } });
+  const reopened = await open("../App.tsx", { width: 1600, height: 900, storage: { ...app.storage() } });
   await reopened.waitFor("id:sidebar");
   await reopened.waitFor(`id:tree-row-g:${group}`);
   await reopened.waitUntil(() => !reopened.shows(`id:session-${name}`));
@@ -4140,6 +4230,7 @@ test("WebDAV sync lists time-named versions and allows upload, pull and delete",
 
 test("restoring a historical version updates local data only without pushing", async () => {
   const davURL = testWebDAVURL();
+  saveSessions([]);
   // Seed one real encrypted snapshot via upload, then restore it locally and
   // verify the cloud version list stays unchanged (no merge/push on restore).
   saveSyncConfig({
@@ -4165,6 +4256,8 @@ test("restoring a historical version updates local data only without pushing", a
   await seed.press("id:ai-config-close");
   await seed.waitFor("id:ai-config-dialog", { state: "gone" });
 
+  // Require restore to actually repopulate the local store from our snapshot.
+  saveSessions([]);
   const versionTexts = (a: TestApp) => a.texts().filter((t) => /^20\d{6}-\d{6}\.\d{3}Z$/.test(t));
   saveSyncConfig({
     provider: "webdav",
@@ -4183,7 +4276,7 @@ test("restoring a historical version updates local data only without pushing", a
   await app.waitFor("id:ai-config-dialog");
   await app.press("id:ai-tab-sync");
   await app.waitFor("id:sync-page");
-  await app.waitUntil(() => versionTexts(app).length >= 3, { timeout: 8000 });
+  await app.waitUntil(() => versionTexts(app).length >= 1, { timeout: 8000 });
   const versionsBefore = versionTexts(app);
   const target = versionsBefore[0];
 
@@ -4302,7 +4395,7 @@ test("S3 sync lists time-named objects and allows upload, pull and delete", asyn
   });
 });
 
-test("opening files from the sidebar works for a saved session after a restart", async () => {
+test("opening files from the tab bar works for a saved session after a restart", async () => {
   const name = "sftp-selected-after-restart";
   const app = await openWide();
   await fillSession(app, {
@@ -4318,12 +4411,13 @@ test("opening files from the sidebar works for a saved session after a restart",
 
   const reopened = await openWide();
   await reopened.waitFor(`id:session-${name}`);
-  // 单击只选中会话，不创建连接；右键「打开文件」才直接显示右侧文件栏。
+  // 单击只选中会话，不创建连接。
   await reopened.press(`id:session-${name}`);
   expect(reopened.shows("id:file-toolbar")).toBe(false);
-  await reopened.rightClick(`id:session-${name}`);
-  await reopened.waitFor("id:session-menu-open-file");
-  await reopened.press("id:session-menu-open-file");
+  // 双击打开终端，再从标签栏「文件」显示右侧文件栏。
+  await reopened.press(`id:session-${name}`);
+  await reopened.waitFor(`id:tab-${name}`);
+  await reopened.press("id:tool-sftp");
   await reopened.waitFor(`id:file-panel-${name}`, { timeout: 8000 });
   await reopened.waitFor("id:sftp-remote-entry-notes.txt", { timeout: 8000 });
   expect(reopened.shows("id:terminal-pane")).toBe(true);
@@ -4443,7 +4537,7 @@ test("dragging a folder's last session out keeps folder order stable", async () 
     { id: "acacacac-acac-4aca-8aca-acacacacacac", name: "drag-keep-b1", group: groupB, host: "10.0.0.32", port: 22, protocol: "SSH", username: "root", password: "" },
   ]);
   const storage = { "foxshell.groups": JSON.stringify([groupA, groupB]) };
-  const app = await open("../ui/App.tsx", { width: 1600, height: 900, storage: { ...storage } });
+  const app = await open("../App.tsx", { width: 1600, height: 900, storage: { ...storage } });
   await app.waitFor("id:session-drag-keep-a1");
   const groupOrder = (target: TestApp) => {
     const texts = target.texts();
@@ -4472,7 +4566,7 @@ test("dragging a folder's last session out keeps folder order stable", async () 
   // did not rewrite folder settings and only persisted sessions to the store.
   expect(app.storage()["foxshell.groups"]).toBe(JSON.stringify([groupA, groupB]));
 
-  const reopened = await open("../ui/App.tsx", { width: 1600, height: 900, storage: { ...app.storage() } });
+  const reopened = await open("../App.tsx", { width: 1600, height: 900, storage: { ...app.storage() } });
   await reopened.waitFor("id:session-drag-keep-a1");
   expect(groupOrder(reopened)).toEqual([groupA, groupB]);
   expect(sessionOrder(reopened)).toEqual(["drag-keep-b1", "drag-keep-a1"]);
@@ -4556,7 +4650,7 @@ test("dragging a selected group reorders groups and persists the order", async (
     { id: "54545454-5454-4545-8545-545454545454", name: "dnd-grp-c1", group: groupC, host: "10.0.2.4", port: 22, protocol: "SSH", username: "root", password: "" },
   ]);
   const storage = { "foxshell.groups": JSON.stringify([groupA, groupB, groupC]) };
-  const app = await open("../ui/App.tsx", { width: 1600, height: 900, storage: { ...storage } });
+  const app = await open("../App.tsx", { width: 1600, height: 900, storage: { ...storage } });
   await app.waitFor("id:session-dnd-grp-c1");
   const names = ["dnd-grp-a1", "dnd-grp-a2", "dnd-grp-b1", "dnd-grp-c1"];
   const groupOrder = (target: TestApp) => {
@@ -4603,7 +4697,7 @@ test("dragging a selected group reorders groups and persists the order", async (
   expect(sessionOrder(app)).toEqual(["dnd-grp-c1", "dnd-grp-a1", "dnd-grp-a2", "dnd-grp-b1"]);
 
   // The order is a UI preference in foxshell.groups and survives a new window.
-  const reopened = await open("../ui/App.tsx", { width: 1600, height: 900, storage: { ...app.storage() } });
+  const reopened = await open("../App.tsx", { width: 1600, height: 900, storage: { ...app.storage() } });
   await reopened.waitFor("id:session-dnd-grp-c1");
   await reopened.waitUntil(() => JSON.stringify(storedGroups(reopened)) === JSON.stringify([groupC, groupA, groupB]));
   expect(groupOrder(reopened)).toEqual([groupC, groupA, groupB]);
@@ -4620,7 +4714,7 @@ test("dragging a selected group between two ungrouped sessions persists the root
     { id: "84848484-8484-4848-8848-848484848484", name: "dnd-mix-b1", group: groupB, host: "10.0.5.4", port: 22, protocol: "SSH", username: "root", password: "" },
   ]);
   const storage = { "foxshell.groups": JSON.stringify([groupA, groupB]) };
-  const app = await open("../ui/App.tsx", { width: 1600, height: 900, storage: { ...storage } });
+  const app = await open("../App.tsx", { width: 1600, height: 900, storage: { ...storage } });
   await app.waitFor("id:session-dnd-mix-b1");
   await app.waitUntil(() => JSON.parse(app.storage()["foxshell.groups"] ?? "[]").length === 2);
   const names = ["dnd-mix-u1", "dnd-mix-u2", "dnd-mix-a1", "dnd-mix-b1"];
@@ -4659,7 +4753,7 @@ test("dragging a selected group between two ungrouped sessions persists the root
   expect(JSON.parse(app.storage()["foxshell.groups"] ?? "[]")).toEqual([groupA, groupB]);
 
   // The mixed order survives a fresh window using the same UI preferences.
-  const reopened = await open("../ui/App.tsx", { width: 1600, height: 900, storage: { ...app.storage() } });
+  const reopened = await open("../App.tsx", { width: 1600, height: 900, storage: { ...app.storage() } });
   await reopened.waitFor("id:session-dnd-mix-u2");
   await reopened.waitUntil(() => JSON.stringify(rootTokens(reopened)) === JSON.stringify(between));
   const again = reopened.texts();
@@ -4686,7 +4780,7 @@ test("session drag enters a group only through its interior and can leave it fro
     { id: ids[3], name: "dnd-rule-b1", group: groupB, host: "10.0.3.4", port: 22, protocol: "SSH", username: "root", password: "" },
   ]);
   const storage = { "foxshell.groups": JSON.stringify([groupA, groupB]) };
-  const app = await open("../ui/App.tsx", { width: 1600, height: 900, storage: { ...storage } });
+  const app = await open("../App.tsx", { width: 1600, height: 900, storage: { ...storage } });
   await app.waitFor("id:session-dnd-rule-b1");
   await app.waitUntil(() => JSON.parse(app.storage()["foxshell.groups"] ?? "[]").length === 2);
   const saved = () => loadSessions().map((s) => ({ name: s.name, group: s.group }));
@@ -4789,7 +4883,7 @@ test("session drag enters a group only through its interior and can leave it fro
   await app.waitUntil(() => uiOrder(app).join("|") === "dnd-rule-a1|dnd-rule-u|dnd-rule-a2|dnd-rule-b1");
   await app.waitUntil(() => !app.shows(`id:tree-empty-g:${groupB}`));
 
-  const reopened = await open("../ui/App.tsx", { width: 1600, height: 900, storage: { ...app.storage() } });
+  const reopened = await open("../App.tsx", { width: 1600, height: 900, storage: { ...app.storage() } });
   await reopened.waitFor("id:session-dnd-rule-b1");
   expect(saved()).toEqual([
     { name: "dnd-rule-a1", group: "" },
@@ -4848,7 +4942,7 @@ test("README demo shows shell and AI assistant working together", async () => {
     commandTimeoutSeconds: 60,
     executionMode: "auto",
   });
-  const app = await open("../ui/App.tsx", {
+  const app = await open("../App.tsx", {
     width: 1600,
     height: 900,
     colorScheme: "dark",

@@ -393,7 +393,7 @@ function App() {
   };
 
   // Most-recently-used bookkeeping for tabs of the same saved session. It is
-  // only used by "打开文件" to pick which existing workspace to activate.
+  // used to pick which existing file workspace to activate.
   const tabLastUsed = new Map<string, number>();
   let tabUseClock = 0;
   const touchTab = (id: string) => {
@@ -1209,7 +1209,7 @@ function App() {
     }
   };
 
-  // Open (or reuse) the right-side file workspace for a sidebar session:
+  // Open (or reuse) the right-side file workspace after credentials are ready:
   // 1. the current tab already belongs to that session -> show it;
   // 2. otherwise the most recently used tab of that session -> activate it;
   // 3. otherwise create a new tab with SFTP open.
@@ -1341,7 +1341,9 @@ function App() {
     />
   );
 
-  const renderFileWorkspaceForEach = () => (
+  // Own each connection at tab scope, not inside the resizable panel that
+  // unmounts on collapse and changes layout when switching tabs.
+  const fileWorkspaces = (
     <Each of={fileTabs()} key={(t) => `${t.id}#${t.fileConnectKey}`}>
       {(t) => {
         const tabId = untracked(() => t().id);
@@ -1410,7 +1412,6 @@ function App() {
                 onSelect={selectSession}
                 onSelectGroup={selectGroup}
                 onOpenSession={addTab}
-                onOpenFileSession={openFileForSession}
                 onNewSession={openNew}
                 onEditSession={(s) => openEdit(s)}
                 onDuplicateSession={duplicateSession}
@@ -1590,7 +1591,7 @@ function App() {
                   }}
                   fullWidth={fileDualActive()}
                 >
-                  {renderFileWorkspaceForEach()}
+                  {fileWorkspaces}
                 </LiveResizeShell>
               </View>
             )}

@@ -5,6 +5,7 @@ import (
 
 	bterm "github.com/nsgo-dev/nsgo/base/terminal"
 	"github.com/nsgo-dev/nsgo/core"
+	"github.com/nsgo-dev/nsgo/icons/lucide"
 	"github.com/nsgo-dev/nsgo/nsgotest"
 )
 
@@ -47,16 +48,17 @@ func TestTerminalMenuItemLeadingIcons(t *testing.T) {
 		}
 	}
 
-	copyIcon, ok := leading[bterm.CopyToClipboard].(core.Icon)
-	if !ok || copyIcon.SVG == nil {
-		t.Fatalf("copy leading = %#v, want an SVG icon", leading[bterm.CopyToClipboard])
-	}
-	pasteIcon, ok := leading[bterm.PasteFromClipboard].(core.Icon)
-	if !ok || pasteIcon.SVG == nil {
-		t.Fatalf("paste leading = %#v, want an SVG icon", leading[bterm.PasteFromClipboard])
-	}
-	if copyIcon.SVG == pasteIcon.SVG {
-		t.Fatal("paste icon reuses the copy glyph, want the clipboard-paste glyph")
+	for action, want := range map[bterm.Action]*core.SVG{
+		bterm.CopyToClipboard:    lucide.Copy(),
+		bterm.PasteFromClipboard: lucide.ClipboardPaste(),
+	} {
+		icon, ok := leading[action].(core.Icon)
+		if !ok || icon.SVGFunc == nil {
+			t.Fatalf("%v leading: want a core.Icon with SVGFunc", action)
+		}
+		if got := icon.SVGFunc(); got == nil || got != want {
+			t.Fatalf("%v leading: got SVG %p, want %p", action, got, want)
+		}
 	}
 	if leading[bterm.SelectAll] != nil || leading[bterm.ClearScreen] != nil {
 		t.Fatalf("unexpected leading icons for select-all/clear: %#v %#v",

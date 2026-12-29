@@ -59,9 +59,11 @@ type TransferResult struct {
 }
 
 type sftpSession struct {
-	client *ssh.Client
-	sc     *sftp.Client
-	home   string
+	client  *ssh.Client
+	sc      *sftp.Client
+	home    string
+	redial  func() (*sftpSession, error)
+	retryMu sync.Mutex
 }
 
 var (
@@ -107,20 +109,14 @@ func sftpOpen(ctx context.Context, host string, port int, username, password, ke
 	if username == "" {
 		username = "root"
 	}
-	client, err := dialSSHClient(host, port, username, password, keyData, keyPass, 15*time.Second)
+	dial := func() (*sftpSession, error) {
+		return dialSftp(host, port, username, password, keyData, keyPass)
+	}
+	sess, err := dial()
 	if err != nil {
-		return SftpConnectResult{}, errors.New(describeSSHError(err))
+		return SftpConnectResult{}, err
 	}
-	sc, err := sftp.NewClient(client)
-	if err != nil {
-		_ = client.Close()
-		return SftpConnectResult{}, fmt.Errorf("服务器未提供 SFTP 子系统：%v", err)
-	}
-	home, err := sc.Getwd()
-	if err != nil || home == "" {
-		home = "/"
-	}
-	sess := &sftpSession{client: client, sc: sc, home: path.Clean(home)}
+	sess.redial = dial
 	connID := fmt.Sprintf("sftp-%d", sftpSeq.Add(1))
 	sftpMu.Lock()
 	sftpSessions[connID] = sess
@@ -134,6 +130,64 @@ func sftpOpen(ctx context.Context, host string, port int, username, password, ke
 	return SftpConnectResult{ConnID: connID, Home: sess.home, Listing: listing}, nil
 }
 
+func dialSftp(host string, port int, username, password, keyData, keyPass string) (*sftpSession, error) {
+	client, err := dialSSHClient(host, port, username, password, keyData, keyPass, 15*time.Second)
+	if err != nil {
+		return nil, errors.New(describeSSHError(err))
+	}
+	sc, err := sftp.NewClient(client)
+	if err != nil {
+		_ = client.Close()
+		return nil, fmt.Errorf("服务器未提供 SFTP 子系统：%v", err)
+	}
+	home, err := sc.Getwd()
+	if err != nil || home == "" {
+		home = "/"
+	}
+	return &sftpSession{client: client, sc: sc, home: path.Clean(home)}, nil
+}
+
+// Retry only the opening read of a user operation, never a mutation or partial transfer.
+func sftpFirst[T any](ctx context.Context, id string, sess *sftpSession, read func(*sftpSession) (T, error)) (*sftpSession, T, error) {
+	value, err := read(sess)
+	if err == nil || ctx.Err() != nil || !(errors.Is(err, sftp.ErrSSHFxConnectionLost) || errors.Is(err, sftp.ErrSSHFxNoConnection) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrClosedPipe)) {
+		return sess, value, err
+	}
+	next, err := sess.reconnect(ctx, id)
+	if err != nil {
+		return sess, value, err
+	}
+	value, err = read(next)
+	return next, value, err
+}
+
+func (s *sftpSession) reconnect(ctx context.Context, id string) (*sftpSession, error) {
+	// Concurrent operations on the same stale handle share one replacement.
+	s.retryMu.Lock()
+	defer s.retryMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if current, err := lookupSftp(id); current != s {
+		return current, err
+	}
+	next, err := s.redial()
+	if err != nil {
+		return nil, err
+	}
+	next.redial = s.redial
+	sftpMu.Lock()
+	if sftpSessions[id] != s { // Workspace closed while dialing.
+		sftpMu.Unlock()
+		next.close()
+		return nil, errors.New("SFTP 连接已断开，请重新连接。")
+	}
+	sftpSessions[id] = next
+	sftpMu.Unlock()
+	s.close()
+	return next, ctx.Err()
+}
+
 // sftpClose ends one SFTP connection; other connections stay open.
 func sftpClose(connID string) {
 	sftpMu.Lock()
@@ -143,6 +197,10 @@ func sftpClose(connID string) {
 	if sess == nil {
 		return
 	}
+	sess.close()
+}
+
+func (sess *sftpSession) close() {
 	_ = sess.sc.Close()
 	_ = sess.client.Close()
 }
@@ -157,7 +215,10 @@ func sftpList(ctx context.Context, connID, dir string) (DirListing, error) {
 	if err != nil {
 		return DirListing{}, err
 	}
-	return remoteListing(ctx, sess, dir)
+	_, listing, err := sftpFirst(ctx, connID, sess, func(s *sftpSession) (DirListing, error) {
+		return remoteListing(ctx, s, dir)
+	})
+	return listing, err
 }
 
 // maxSymlinkStatWorkers bounds concurrent Stat calls when resolving symlinks
@@ -187,7 +248,7 @@ func remoteListing(ctx context.Context, sess *sftpSession, dir string) (DirListi
 			infos, err = sc.ReadDirContext(ctx, dir)
 		}
 		if err != nil {
-			return DirListing{}, fmt.Errorf("无法读取远程目录 %s：%v", dir, err)
+			return DirListing{}, fmt.Errorf("无法读取远程目录 %s：%w", dir, err)
 		}
 	}
 	if err := ctx.Err(); err != nil {
@@ -441,6 +502,11 @@ func sftpUpload(ctx context.Context, connID, localPath, remoteDir string) (Trans
 	if err != nil {
 		return TransferResult{}, fmt.Errorf("无法读取本地路径 %s：%v", localPath, err)
 	}
+	// Upload can start with a destructive Create, so check before writing.
+	sess, _, err = sftpFirst(ctx, connID, sess, func(s *sftpSession) (string, error) { return s.sc.Getwd() })
+	if err != nil {
+		return TransferResult{}, err
+	}
 	remoteDir = strings.TrimSpace(remoteDir)
 	if remoteDir == "" {
 		remoteDir = sess.home
@@ -538,7 +604,6 @@ func sftpDownload(ctx context.Context, connID, remotePath, localDir string) (Tra
 	if err != nil {
 		return TransferResult{}, err
 	}
-	sc := sess.sc
 	remotePath = strings.TrimSpace(remotePath)
 	if remotePath == "" {
 		return TransferResult{}, errors.New("没有选择远程文件。")
@@ -547,7 +612,8 @@ func sftpDownload(ctx context.Context, connID, remotePath, localDir string) (Tra
 		remotePath = path.Join(sess.home, remotePath)
 	}
 	remotePath = path.Clean(remotePath)
-	fi, err := sc.Stat(remotePath)
+	sess, fi, err := sftpFirst(ctx, connID, sess, func(s *sftpSession) (os.FileInfo, error) { return s.sc.Stat(remotePath) })
+	sc := sess.sc
 	if err != nil {
 		return TransferResult{}, fmt.Errorf("无法读取远程路径 %s：%v", remotePath, err)
 	}
