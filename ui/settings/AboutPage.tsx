@@ -1,15 +1,29 @@
-// The About settings page: app identity, version and build information.
+// The About settings page: app identity, version and local data directory.
 import { Text, View } from "nsgo";
-import { appVersion } from "xshell";
+import { openPath } from "nsgo/desktop";
+import { appVersion, localDataDir } from "xshell";
 import { C, FS, FONT_MONO, FONT_UI, R, shadowSm } from "../theme";
 import { Icon } from "../icons";
-import { BrandMark } from "../ui";
-import { SECTION_CAPTION, SectionLabel } from "../ui";
+import { BrandMark, SECTION_CAPTION, SectionLabel, UiButton } from "../ui";
+import { toast } from "../toast";
 import { Card, PageHeader, Row } from "./cards";
 
-/** Reported by the Go backend (nsgo.yaml version). */
+/** Reported by the Go backend (embedded backend/VERSION resource). */
 export const APP_VERSION = appVersion();
-export const APP_ID = "dev.nsgo.foxshell";
+
+function messageOf(e: unknown): string {
+  return e instanceof Error ? e.message : String(e);
+}
+
+function openLocalDataDir() {
+  try {
+    void Promise.resolve(openPath(localDataDir())).catch((e) =>
+      toast.show(`无法打开本地数据目录：${messageOf(e)}`, "error"),
+    );
+  } catch (e) {
+    toast.show(`无法打开本地数据目录：${messageOf(e)}`, "error");
+  }
+}
 
 function InfoRow(props: { label: string; value: string; mono?: boolean; last?: boolean }) {
   return (
@@ -69,9 +83,28 @@ export function AboutPage() {
       <Card>
         <InfoRow label="应用名称" value="FoxShell" />
         <InfoRow label="版本" value={`v${APP_VERSION}`} mono />
-        <InfoRow label="应用标识" value={APP_ID} mono />
-        <InfoRow label="运行方式" value="原生应用" />
-        <InfoRow label="本地数据目录" value="<配置目录>/foxshell" mono last />
+        <Row label="本地数据目录" last compact testID="about-data-dir-row">
+          <Text
+            style={{
+              fontFamily: FONT_MONO,
+              fontSize: FS.sm,
+              lineHeight: 18,
+              color: C.text,
+            }}
+          >
+            {"<配置目录>/foxshell"}
+          </Text>
+          <View style={{ marginLeft: 10 }}>
+            <UiButton
+              testID="about-open-data-dir"
+              label="打开"
+              icon="folder"
+              size="sm"
+              variant="secondary"
+              onPress={openLocalDataDir}
+            />
+          </View>
+        </Row>
       </Card>
 
       <View style={{ marginTop: 16, flexDirection: "row", alignItems: "center", gap: 6 }}>
