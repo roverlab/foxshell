@@ -160,3 +160,45 @@ func TestSnapshotStoreSharedOperationsWithMemoryDouble(t *testing.T) {
 		t.Fatalf("put error = %v, want boom", err)
 	}
 }
+
+func TestSnapshotVersionsPage(t *testing.T) {
+	ctx := context.Background()
+	store := newMemorySnapshotStore()
+	base := time.Date(2026, 12, 25, 8, 0, 0, 0, time.UTC)
+	names := make([]string, 5)
+	for i := range names {
+		names[i] = syncSnapshotName(base.Add(time.Duration(i) * time.Second))
+		store.objects[names[i]] = []byte(fmt.Sprintf("payload-%d", i))
+	}
+
+	first, err := snapshotVersionsPage(ctx, store, "", 2)
+	if err != nil {
+		t.Fatalf("page 1: %v", err)
+	}
+	if len(first.Versions) != 2 || first.NextCursor != names[3] {
+		t.Fatalf("page 1 = %+v, want %q,%q and cursor %q", first.Versions, names[4], names[3], names[3])
+	}
+	// A new snapshot pushed between page loads must not shift or duplicate the
+	// already-returned pages.
+	newer := syncSnapshotName(base.Add(time.Minute))
+	store.objects[newer] = []byte("newer")
+	second, err := snapshotVersionsPage(ctx, store, first.NextCursor, 2)
+	if err != nil {
+		t.Fatalf("page 2: %v", err)
+	}
+	if len(second.Versions) != 2 || second.Versions[0].ID != names[2] || second.NextCursor != names[1] {
+		t.Fatalf("page 2 = %+v cursor %q, want %q,%q and cursor %q", second.Versions, second.NextCursor, names[2], names[1], names[1])
+	}
+	// Deleting the cursor snapshot itself still resumes at the next older one.
+	delete(store.objects, names[1])
+	last, err := snapshotVersionsPage(ctx, store, second.NextCursor, 2)
+	if err != nil {
+		t.Fatalf("page 3: %v", err)
+	}
+	if len(last.Versions) != 1 || last.Versions[0].ID != names[0] || last.NextCursor != "" {
+		t.Fatalf("page 3 = %+v cursor %q, want only %q and no cursor", last.Versions, last.NextCursor, names[0])
+	}
+	if _, err := snapshotVersionsPage(ctx, store, "../bad", 2); err == nil {
+		t.Fatal("invalid snapshot cursor was accepted")
+	}
+}

@@ -3,7 +3,7 @@
 // sessions file, so each test creates its own uniquely named sessions.
 import { expect, open, test } from "nsgo/test";
 import { testDropSSH } from "xshell";
-import { loadAIConfig, loadAIChats, saveAIChats, saveAIConfig, testAIChatModels, testAIOpenCodeSessions, testSftpLocalDir, testSetSftpDelayMs, testSetPickDirectoryResult, testWebDAVURL, testS3Endpoint, saveKeys, saveSessions, loadSessions, saveSyncConfig, loadSyncConfig, getTerminalFont, setTerminalFont, listTerminalFonts, appVersion } from "xshell";
+import { loadAIConfig, loadAIChats, saveAIChats, saveAIConfig, testAIChatModels, testAIOpenCodeSessions, testSftpLocalDir, testSetSftpDelayMs, testSetPickDirectoryResult, testWebDAVURL, testS3Endpoint, saveKeys, saveSessions, loadSessions, saveSyncConfig, loadSyncConfig, syncPush, getTerminalFont, setTerminalFont, listTerminalFonts, appVersion } from "xshell";
 
 import { transferRoute } from "../ui/sftp/transfer";
 import { uiKey } from "../ui/data";
@@ -4215,6 +4215,70 @@ test("WebDAV sync lists time-named versions and allows upload, pull and delete",
   await app.waitUntil(() => hasText(app, "同步完成：与云端配置一致，未上传新版本"), { timeout: 8000 });
   await app.waitUntil(() => app.value("id:titlebar-sync-text") === "已同步 · 刚刚");
 
+  saveSyncConfig({
+    provider: "github",
+    token: "",
+    gistId: "",
+    baseURL: "",
+    webDAVURL: "",
+    webDAVUsername: "",
+    webDAVPassword: "",
+    password: "",
+    skipMerge: false,
+  });
+});
+
+test("WebDAV version history pages with load more", async () => {
+  const davURL = testWebDAVURL();
+  const cfg = {
+    provider: "webdav",
+    token: "",
+    gistId: "",
+    baseURL: "",
+    webDAVURL: davURL,
+    webDAVUsername: "dav-user",
+    webDAVPassword: "dav-app-password",
+    password: "webdav-sync-password",
+    skipMerge: true,
+  };
+  saveSyncConfig(cfg);
+  saveSessions([]);
+  // Seed more than two pages (10 each) of encrypted snapshots.
+  for (let i = 0; i < 21; i++) {
+    await syncPush(cfg);
+  }
+  const app = await openWide();
+  await app.press("id:open-settings");
+  await app.waitFor("id:ai-config-dialog");
+  await app.press("id:ai-tab-sync");
+  await app.waitFor("id:sync-page");
+  await app.waitFor("id:version-load-more", { timeout: 8000 });
+  const shown = () => app.texts().filter((t) => /^20\d{6}-\d{6}\.\d{3}Z$/.test(t));
+  // Only the first page is loaded and rendered initially.
+  expect(shown().length).toBe(10);
+
+  await app.scroll("id:sync-page-scroll", 6000);
+  await app.press("id:version-load-more");
+  await app.waitUntil(() => shown().length === 20, { timeout: 8000 });
+  expect(app.shows("id:version-load-more")).toBe(true);
+  await app.scroll("id:sync-page-scroll", 6000);
+  await app.press("id:version-load-more");
+  await app.waitUntil(() => shown().length > 20, { timeout: 8000 });
+  expect(app.shows("id:version-load-more")).toBe(false);
+
+  // Deleting a version keeps the already-loaded pages instead of collapsing
+  // back to the first page.
+  await app.scroll("id:sync-page-scroll", -6000);
+  const target = shown()[0];
+  await app.press(`id:version-delete-${target}`);
+  await app.waitFor("id:confirm-dialog");
+  await app.press("id:confirm-ok");
+  await app.waitFor(`id:version-row-${target}`, { state: "gone", timeout: 8000 });
+  await app.waitUntil(() => shown().length > 20, { timeout: 8000 });
+  expect(app.shows("id:version-load-more")).toBe(false);
+
+  await app.press("id:ai-config-close");
+  await app.waitFor("id:ai-config-dialog", { state: "gone" });
   saveSyncConfig({
     provider: "github",
     token: "",

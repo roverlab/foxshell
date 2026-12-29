@@ -8,6 +8,29 @@ import (
 	"time"
 )
 
+const (
+	syncVersionPageDefaultLimit = 10
+	syncVersionPageMaxLimit     = 100
+)
+
+// SyncVersionPage is one page of version history. NextCursor is empty when
+// there are no older versions left; otherwise pass it back to fetch the next
+// page.
+type SyncVersionPage struct {
+	Versions   []SyncVersion `json:"versions"`
+	NextCursor string        `json:"nextCursor"`
+}
+
+func normalizeSyncVersionLimit(limit int) int {
+	if limit <= 0 {
+		return syncVersionPageDefaultLimit
+	}
+	if limit > syncVersionPageMaxLimit {
+		return syncVersionPageMaxLimit
+	}
+	return limit
+}
+
 // SyncRestoreScope selects which categories a local restore replaces. It is
 // passed explicitly per restore action and is independent of SyncConfig.Scope.
 type SyncRestoreScope struct {
@@ -84,6 +107,20 @@ func syncVersions(ctx context.Context, cfg SyncConfig) ([]SyncVersion, error) {
 		return nil, err
 	}
 	return target.Versions(ctx)
+}
+
+// syncVersionsPage returns one page of version history starting after cursor.
+// An empty cursor starts at the newest version.
+func syncVersionsPage(ctx context.Context, cfg SyncConfig, cursor string, limit int) (SyncVersionPage, error) {
+	cfg, err := normalizeSyncConfig(cfg)
+	if err != nil {
+		return SyncVersionPage{}, err
+	}
+	target, err := newSyncTarget(cfg)
+	if err != nil {
+		return SyncVersionPage{}, err
+	}
+	return target.VersionPage(ctx, strings.TrimSpace(cursor), normalizeSyncVersionLimit(limit))
 }
 
 // syncVersionContent GETs the encrypted sync file for one GitHub revision or

@@ -14,6 +14,7 @@ type syncTarget interface {
 	PutSnapshot(ctx context.Context, content []byte) (syncPutRef, error)
 	ReadLatest(ctx context.Context) (syncPullSource, error)
 	Versions(ctx context.Context) ([]SyncVersion, error)
+	VersionPage(ctx context.Context, cursor string, limit int) (SyncVersionPage, error)
 	ReadVersion(ctx context.Context, version string) ([]byte, error)
 	DeleteVersion(ctx context.Context, version string) error
 	ShortVersionID(version string) string
@@ -89,6 +90,10 @@ func (t *snapshotSyncTarget) ReadLatest(ctx context.Context) (syncPullSource, er
 
 func (t *snapshotSyncTarget) Versions(ctx context.Context) ([]SyncVersion, error) {
 	return snapshotVersions(ctx, t.store)
+}
+
+func (t *snapshotSyncTarget) VersionPage(ctx context.Context, cursor string, limit int) (SyncVersionPage, error) {
+	return snapshotVersionsPage(ctx, t.store, cursor, limit)
 }
 
 func (t *snapshotSyncTarget) ReadVersion(ctx context.Context, version string) ([]byte, error) {

@@ -967,16 +967,16 @@ func mergeSyncAIConfig(local, remote AIConfig) (merged AIConfig, added, updated 
 
 func init() {
 	tsx.RegisterFunctions("xshell", map[string]any{
-		"loadSyncConfig":      loadSyncConfig,
-		"saveSyncConfig":      saveSyncConfig,
-		"syncTestConnection":  syncTestConnection,
-		"syncPush":            syncPush,
-		"syncPushIfChanged":   syncPushIfChanged,
-		"syncPull":            syncPull,
-		"syncVersions":        syncVersions,
+		"loadSyncConfig":     loadSyncConfig,
+		"saveSyncConfig":     saveSyncConfig,
+		"syncTestConnection": syncTestConnection,
+		"syncPush":           syncPush,
+		"syncPushIfChanged":  syncPushIfChanged,
+		"syncPull":           syncPull,
+		"syncVersionsPage":   syncVersionsPage,
 		"syncRollbackVersion": func(ctx context.Context, cfg SyncConfig, version string, scope *SyncRestoreScope) (SyncRollbackResult, error) {
 			return syncRollbackVersion(ctx, cfg, version, scope)
 		},
-		"syncDeleteVersion":   syncDeleteVersion,
+		"syncDeleteVersion": syncDeleteVersion,
 	})
 }

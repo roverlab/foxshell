@@ -5,7 +5,7 @@
 // be deleted.
 import { effect, signal, Text, untracked, View } from "nsgo";
 import { Checkbox } from "nsgo/ui";
-import { syncDeleteVersion, syncRollbackVersion, syncVersions, type SyncConfig, type SyncVersion } from "xshell";
+import { syncDeleteVersion, syncRollbackVersion, syncVersionsPage, type SyncConfig, type SyncVersion } from "xshell";
 import { C, FS, FONT_MONO, FONT_UI, R, shadowMenu } from "../theme";
 import { Badge, IconTile, SECTION_CAPTION, SectionLabel, UiButton } from "../ui";
 import { ConfirmDialog } from "../components/Dialog";
@@ -15,6 +15,8 @@ import { syncConfigReady, syncSnapshotProviderLabel, type SyncProviderId } from 
 import { FULL_SYNC_SCOPE, SYNC_SCOPE_ITEMS, type SyncScope } from "../syncScope";
 import { Card, Row } from "./cards";
 import { syncDataChanged } from "./SyncPage";
+
+const VERSION_PAGE_SIZE = 10;
 
 function errText(e: unknown): string {
   if (e instanceof Error) return e.message;
@@ -39,7 +41,10 @@ export function VersionManager(props: {
   refreshKey: () => number;
 }) {
   const versions = signal<SyncVersion[]>([]);
-  const busy = signal(""); // "" | "load" | "rollback" | "delete"
+  const nextCursor = signal("");
+  const busy = signal(""); // "" | "rollback" | "delete"
+  const loading = signal(false);
+  const loadingMore = signal(false);
   const loadError = signal("");
   const rollbackTarget = signal<SyncVersion | null>(null);
   const restoreScope = signal<SyncScope>(FULL_SYNC_SCOPE);
@@ -56,36 +61,63 @@ export function VersionManager(props: {
     return true;
   };
   const hasPassword = () => String(props.config().password ?? "").trim() !== "";
+  const anyBusy = () => busy() !== "" || loading() || loadingMore();
 
-  const loadVersions = async (notify: boolean) => {
+  const loadPage = async (cursor: string, append: boolean, notify: boolean, limit = VERSION_PAGE_SIZE) => {
     const cfg = props.config();
     const snapshot = props.provider() !== "github";
     if (!canList()) {
       loadSeq += 1;
       versions.set([]);
+      nextCursor.set("");
       loadError.set("");
+      loading.set(false);
+      loadingMore.set(false);
       return;
     }
     const seq = ++loadSeq;
-    const ownBusy = busy() === "";
-    if (ownBusy) {
-      busy.set("load");
+    if (append) {
+      loadingMore.set(true);
+    } else {
+      loading.set(true);
+      loadingMore.set(false);
       versions.set([]);
+      nextCursor.set("");
       loadError.set("");
     }
     try {
-      const list = await syncVersions(cfg);
+      const page = await syncVersionsPage(cfg, cursor, limit);
       if (seq !== loadSeq) return;
-      versions.set(Array.isArray(list) ? list : []);
+      const items = Array.isArray(page?.versions) ? page.versions : [];
+      if (append) {
+        const seen = new Set(versions().map((v) => v.id ?? ""));
+        versions.set(versions().concat(items.filter((v) => !seen.has(v.id ?? ""))));
+      } else {
+        versions.set(items);
+      }
+      nextCursor.set(page?.nextCursor ?? "");
       loadError.set("");
     } catch (e) {
       if (seq !== loadSeq) return;
       const msg = errText(e);
-      loadError.set(msg);
-      if (notify) toast.show(`读取${snapshot ? `${providerLabel()} 文件列表` : "版本历史"}失败：${msg}`, "error");
+      if (append) {
+        toast.show(`加载更多版本失败：${msg}`, "error");
+      } else {
+        loadError.set(msg);
+        if (notify) toast.show(`读取${snapshot ? `${providerLabel()} 文件列表` : "版本历史"}失败：${msg}`, "error");
+      }
     } finally {
-      if (seq === loadSeq && ownBusy) busy.set("");
+      if (seq === loadSeq) {
+        loading.set(false);
+        loadingMore.set(false);
+      }
     }
+  };
+
+  const loadMore = async () => {
+    const cursor = nextCursor();
+    if (!cursor || anyBusy() || !canList()) return;
+    await loadPage(cursor, true, false);
   };
 
   // Refresh the history list on mount, when switching provider, and whenever
@@ -94,7 +126,7 @@ export function VersionManager(props: {
     props.refreshKey();
     props.provider();
     untracked(() => {
-      void loadVersions(false);
+      void loadPage("", false, false);
     });
   });
 
@@ -111,6 +143,7 @@ export function VersionManager(props: {
       toast.show("请先填写同步密码。", "info");
       return;
     }
+    if (anyBusy()) return;
     busy.set("rollback");
     try {
       const restored = await syncRollbackVersion(cfg, target.id ?? "", restoreScope());
@@ -135,11 +168,15 @@ export function VersionManager(props: {
     if (!target) return;
     deleteTarget.set(null);
     if (!isSnapshot()) return;
+    if (anyBusy()) return;
+    const keepCount = Math.max(VERSION_PAGE_SIZE, versions().length);
     busy.set("delete");
     try {
       await syncDeleteVersion(props.config(), target.id ?? "");
-      await loadVersions(false);
+      busy.set("");
       toast.show(`已删除版本 ${target.shortID || target.id || ""}`, "success");
+      // Keep the pages already loaded visible after deleting one version.
+      await loadPage("", false, false, Math.min(keepCount, 100));
     } catch (e) {
       toast.show(`删除版本失败：${errText(e)}`, "error");
     } finally {
@@ -180,8 +217,8 @@ export function VersionManager(props: {
             size="sm"
             variant="secondary"
             icon="refresh-cw"
-            disabled={busy() !== "" || !canList()}
-            onPress={() => void loadVersions(true)}
+            disabled={anyBusy() || !canList()}
+            onPress={() => void loadPage("", false, true)}
           />
         </Row>
         {loadError() !== "" ? (
@@ -194,7 +231,7 @@ export function VersionManager(props: {
         ) : versions().length === 0 ? (
           <View testID="version-empty" style={{ paddingLeft: 20, paddingRight: 20, paddingTop: 14, paddingBottom: 16, flexDirection: "column", gap: 3 }}>
             <Text style={{ fontFamily: FONT_UI, fontSize: 12, fontWeight: 500, lineHeight: 18, color: C.textSecondary }}>
-              {busy() === "load" ? (isSnapshot() ? `正在读取 ${providerLabel()} 文件列表…` : "正在读取版本历史…") : "暂无历史版本"}
+              {loading() ? (isSnapshot() ? `正在读取 ${providerLabel()} 文件列表…` : "正在读取版本历史…") : "暂无历史版本"}
             </Text>
             <Text style={{ fontFamily: FONT_UI, fontSize: FS.xs, lineHeight: 17, color: C.textMuted }}>
               {isS3()
@@ -244,7 +281,7 @@ export function VersionManager(props: {
                     size="sm"
                     variant="secondary"
                     icon="rotate-ccw"
-                    disabled={busy() !== ""}
+                    disabled={anyBusy()}
                     onPress={() => {
                       restoreScope.set(FULL_SYNC_SCOPE);
                       rollbackTarget.set(v());
@@ -257,7 +294,7 @@ export function VersionManager(props: {
                       size="sm"
                       variant="ghost"
                       icon="trash"
-                      disabled={busy() !== ""}
+                      disabled={anyBusy()}
                       onPress={() => deleteTarget.set(v())}
                     />
                   ) : null}
@@ -266,9 +303,35 @@ export function VersionManager(props: {
             }}
           </Each>
         )}
+        {nextCursor() !== "" ? (
+          <View
+            testID="version-load-more-row"
+            style={{
+              paddingLeft: 20,
+              paddingRight: 20,
+              paddingTop: 12,
+              paddingBottom: 14,
+              borderTopWidth: 1,
+              borderTopColor: C.borderSoft,
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "center",
+            }}
+          >
+            <UiButton
+              testID="version-load-more"
+              label={loadingMore() ? "正在加载…" : "加载更多"}
+              size="sm"
+              variant="secondary"
+              icon="chevron-down"
+              disabled={anyBusy() || !canList()}
+              onPress={() => void loadMore()}
+            />
+          </View>
+        ) : null}
       </Card>
 
-      {busy() !== "" ? (
+      {anyBusy() ? (
         <View testID="version-busy" style={{ marginTop: 10, flexDirection: "row", alignItems: "center", gap: 6 }}>
           <Icon name="refresh-cw" size={12} color={C.accent} />
           <Text style={{ fontFamily: FONT_UI, fontSize: 11, lineHeight: 16, color: C.textMuted }}>
@@ -276,9 +339,11 @@ export function VersionManager(props: {
               ? "正在恢复到本机…"
               : busy() === "delete"
                 ? "正在删除版本…"
-                : isSnapshot()
-                  ? `正在读取 ${providerLabel()} 文件列表…`
-                  : "正在读取版本历史…"}
+                : loadingMore()
+                  ? "正在加载更多版本…"
+                  : isSnapshot()
+                    ? `正在读取 ${providerLabel()} 文件列表…`
+                    : "正在读取版本历史…"}
           </Text>
         </View>
       ) : null}

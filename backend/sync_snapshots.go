@@ -68,6 +68,15 @@ func sortSnapshotObjects(files []snapshotObject) {
 	})
 }
 
+func snapshotVersion(file snapshotObject) SyncVersion {
+	return SyncVersion{
+		ID:        file.Name,
+		ShortID:   syncSnapshotShortID(file.Name),
+		CreatedAt: file.ModTime.Format(time.RFC3339),
+		Title:     "同步快照",
+	}
+}
+
 func snapshotVersions(ctx context.Context, store snapshotStore) ([]SyncVersion, error) {
 	files, err := store.List(ctx)
 	if err != nil {
@@ -76,14 +85,40 @@ func snapshotVersions(ctx context.Context, store snapshotStore) ([]SyncVersion, 
 	sortSnapshotObjects(files)
 	out := make([]SyncVersion, 0, len(files))
 	for _, file := range files {
-		out = append(out, SyncVersion{
-			ID:        file.Name,
-			ShortID:   syncSnapshotShortID(file.Name),
-			CreatedAt: file.ModTime.Format(time.RFC3339),
-			Title:     "同步快照",
-		})
+		out = append(out, snapshotVersion(file))
 	}
 	return out, nil
+}
+
+// snapshotVersionsPage slices the newest-first listing using the full name of
+// the last returned snapshot as the cursor. Names embed a fixed-width UTC
+// timestamp, so string comparison is chronological and stays stable when new
+// snapshots are pushed or the cursor snapshot itself is deleted between pages.
+func snapshotVersionsPage(ctx context.Context, store snapshotStore, cursor string, limit int) (SyncVersionPage, error) {
+	cursor = strings.TrimSpace(cursor)
+	if cursor != "" {
+		if _, ok := parseSyncSnapshotName(cursor); !ok {
+			return SyncVersionPage{}, fmt.Errorf("%s 历史版本游标无效，请刷新版本列表。", store.Label())
+		}
+	}
+	limit = normalizeSyncVersionLimit(limit)
+	files, err := store.List(ctx)
+	if err != nil {
+		return SyncVersionPage{}, err
+	}
+	sortSnapshotObjects(files)
+	page := SyncVersionPage{Versions: make([]SyncVersion, 0, min(limit, len(files)))}
+	for _, file := range files {
+		if cursor != "" && file.Name >= cursor {
+			continue
+		}
+		if len(page.Versions) == limit {
+			page.NextCursor = page.Versions[len(page.Versions)-1].ID
+			break
+		}
+		page.Versions = append(page.Versions, snapshotVersion(file))
+	}
+	return page, nil
 }
 
 func snapshotReadLatest(ctx context.Context, store snapshotStore) (string, []byte, error) {

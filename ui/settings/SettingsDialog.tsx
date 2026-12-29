@@ -696,7 +696,7 @@ export function SettingsDialog(props: {
                   <AboutPage />
                 </SettingsPage>
               ) : tab() === "sync" ? (
-                <SettingsPage>
+                <SettingsPage testID="sync-page-scroll">
                   <SyncPage
                     registerSave={(fn) => {
                       syncSave = fn;

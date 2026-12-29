@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -96,6 +97,18 @@ func newSyncRevisionStub(t *testing.T) *syncRevisionStub {
 			w.WriteHeader(http.StatusMethodNotAllowed)
 			return
 		}
+		perPage := 30
+		if raw := r.URL.Query().Get("per_page"); raw != "" {
+			if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+				perPage = n
+			}
+		}
+		page := 1
+		if raw := r.URL.Query().Get("page"); raw != "" {
+			if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+				page = n
+			}
+		}
 		st.mu.Lock()
 		out := make([]map[string]any, 0, len(st.revisions))
 		for i := len(st.revisions) - 1; i >= 0; i-- {
@@ -103,7 +116,15 @@ func newSyncRevisionStub(t *testing.T) *syncRevisionStub {
 			out = append(out, map[string]any{"version": rev.version, "committed_at": rev.at.Format(time.RFC3339)})
 		}
 		st.mu.Unlock()
-		_ = json.NewEncoder(w).Encode(out)
+		start := (page - 1) * perPage
+		if start > len(out) {
+			start = len(out)
+		}
+		end := start + perPage
+		if end > len(out) {
+			end = len(out)
+		}
+		_ = json.NewEncoder(w).Encode(out[start:end])
 	})
 	mux.HandleFunc("/gists/gist-rev/", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
@@ -265,5 +286,59 @@ func TestSyncVersionsListAndRollbackGitHub(t *testing.T) {
 	// Gist revisions are not deletable; only WebDAV snapshot files can be removed.
 	if err := syncDeleteVersion(ctx, cfg, versions[0].ID); err == nil || !strings.Contains(err.Error(), "只有 WebDAV") {
 		t.Fatalf("delete gist revision error = %v", err)
+	}
+}
+
+func TestSyncVersionsPageGitHub(t *testing.T) {
+	st := newSyncRevisionStub(t)
+	for i := 0; i < 5; i++ {
+		st.add(fmt.Sprintf("payload-%d", i))
+	}
+	cfg := githubSyncConfig(st.srv.URL, "tok", "gist-rev", "pw")
+	ctx := context.Background()
+
+	first, err := syncVersionsPage(ctx, cfg, "", 2)
+	if err != nil {
+		t.Fatalf("page 1: %v", err)
+	}
+	if len(first.Versions) != 2 || first.NextCursor != "2" {
+		t.Fatalf("page 1 = %d items cursor %q, want 2 items cursor 2", len(first.Versions), first.NextCursor)
+	}
+	second, err := syncVersionsPage(ctx, cfg, first.NextCursor, 2)
+	if err != nil {
+		t.Fatalf("page 2: %v", err)
+	}
+	if len(second.Versions) != 2 || second.NextCursor != "3" {
+		t.Fatalf("page 2 = %d items cursor %q, want 2 items cursor 3", len(second.Versions), second.NextCursor)
+	}
+	last, err := syncVersionsPage(ctx, cfg, second.NextCursor, 2)
+	if err != nil {
+		t.Fatalf("page 3: %v", err)
+	}
+	if len(last.Versions) != 1 || last.NextCursor != "" {
+		t.Fatalf("page 3 = %d items cursor %q, want 1 item and no cursor", len(last.Versions), last.NextCursor)
+	}
+	// A trailing empty page is also allowed when the count was an exact
+	// multiple of the page size.
+	extra, err := syncVersionsPage(ctx, cfg, "4", 2)
+	if err != nil {
+		t.Fatalf("trailing page: %v", err)
+	}
+	if len(extra.Versions) != 0 || extra.NextCursor != "" {
+		t.Fatalf("trailing page = %d items cursor %q, want empty page", len(extra.Versions), extra.NextCursor)
+	}
+	// The complete listing is covered exactly once, newest first.
+	seen := map[string]bool{}
+	for _, v := range append(append(first.Versions, second.Versions...), last.Versions...) {
+		if seen[v.ID] {
+			t.Fatalf("duplicate version %q across pages", v.ID)
+		}
+		seen[v.ID] = true
+	}
+	if len(seen) != 5 {
+		t.Fatalf("paged listing covered %d versions, want 5", len(seen))
+	}
+	if _, err := syncVersionsPage(ctx, cfg, "not-a-page", 2); err == nil {
+		t.Fatal("invalid gist page cursor was accepted")
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"strconv"
 	"strings"
 )
 
@@ -37,28 +38,51 @@ func (g *githubSyncTarget) ReadLatest(ctx context.Context) (syncPullSource, erro
 }
 
 func (g *githubSyncTarget) Versions(ctx context.Context) ([]SyncVersion, error) {
-	gistID := g.cfg.GistId
-	if gistID == "" {
-		return nil, errors.New("还没有同步目标：请先推送一次，或填写已有的 Gist ID。")
-	}
-	base, err := syncAPIBase(g.cfg.BaseURL)
+	page, err := g.VersionPage(ctx, "", syncVersionPageMaxLimit)
 	if err != nil {
 		return nil, err
+	}
+	return page.Versions, nil
+}
+
+// VersionPage lists Gist revisions with GitHub's page/per_page query
+// parameters. A full page advertises the following page; an empty trailing
+// page simply returns no items and no cursor.
+func (g *githubSyncTarget) VersionPage(ctx context.Context, cursor string, limit int) (SyncVersionPage, error) {
+	gistID := g.cfg.GistId
+	if gistID == "" {
+		return SyncVersionPage{}, errors.New("还没有同步目标：请先推送一次，或填写已有的 Gist ID。")
+	}
+	cursor = strings.TrimSpace(cursor)
+	page := 1
+	if cursor != "" {
+		parsed, err := strconv.Atoi(cursor)
+		if err != nil || parsed < 1 {
+			return SyncVersionPage{}, errors.New("版本历史游标无效，请刷新版本列表。")
+		}
+		page = parsed
+	}
+	limit = normalizeSyncVersionLimit(limit)
+	base, err := syncAPIBase(g.cfg.BaseURL)
+	if err != nil {
+		return SyncVersionPage{}, err
 	}
 	headers, err := syncAuthHeaders(g.cfg.Token)
 	if err != nil {
-		return nil, err
+		return SyncVersionPage{}, err
 	}
-	data, err := syncDo("GET", base+"/gists/"+url.PathEscape(gistID)+"/commits?per_page=100", headers, nil)
+	url := fmt.Sprintf("%s/gists/%s/commits?per_page=%d&page=%d",
+		base, url.PathEscape(gistID), limit, page)
+	data, err := syncDo("GET", url, headers, nil)
 	if err != nil {
-		return nil, err
+		return SyncVersionPage{}, err
 	}
 	var raw []struct {
 		Version     string `json:"version"`
 		CommittedAt string `json:"committed_at"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
-		return nil, errors.New("读取版本历史失败：服务响应无法解析。")
+		return SyncVersionPage{}, errors.New("读取版本历史失败：服务响应无法解析。")
 	}
 	out := make([]SyncVersion, 0, len(raw))
 	for _, item := range raw {
@@ -73,7 +97,11 @@ func (g *githubSyncTarget) Versions(ctx context.Context) ([]SyncVersion, error) 
 			Title:     "同步快照",
 		})
 	}
-	return out, nil
+	nextCursor := ""
+	if len(out) >= limit {
+		nextCursor = strconv.Itoa(page + 1)
+	}
+	return SyncVersionPage{Versions: out, NextCursor: nextCursor}, nil
 }
 
 func (g *githubSyncTarget) ReadVersion(ctx context.Context, version string) ([]byte, error) {
