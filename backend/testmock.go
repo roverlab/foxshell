@@ -116,6 +116,7 @@ func init() {
 		},
 		"testEmitZmodemState":    emitZmodemEventForTest,
 		"testEmitTerminalOutput": emitTerminalOutputForTest,
+		"testTerminalFocused":    terminalFocusedForTest,
 	})
 }
 

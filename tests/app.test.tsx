@@ -4,7 +4,7 @@
 import { expect, open, test } from "nsgo/test";
 import { testDropSSH } from "xshell";
 import { loadAIConfig, loadAIChats, saveAIChats, saveAIConfig, testAIChatModels, testAIOpenCodeSessions, testSftpLocalDir, testSetSftpDelayMs, testSetPickDirectoryResult, testWebDAVURL, testS3Endpoint, saveKeys, saveSessions, loadSessions, saveSyncConfig, loadSyncConfig, syncPush, getTerminalFont, setTerminalFont, listTerminalFonts, appVersion } from "xshell";
-import { testEmitZmodemState, testEmitTerminalOutput } from "xshell";
+import { testEmitZmodemState, testEmitTerminalOutput, testTerminalFocused } from "xshell";
 
 import { transferRoute } from "../ui/sftp/transfer";
 import { uiKey } from "../ui/data";
@@ -38,6 +38,7 @@ declare module "xshell" {
   export function testSetPickDirectoryResult(dir: string): void;
   export function testEmitZmodemState(tabId: string, state: string): void;
   export function testEmitTerminalOutput(tabId: string, text: string): void;
+  export function testTerminalFocused(tabId: string): boolean;
   export function testAIOpenCodeSessions(reset?: boolean): string[];
   export function testAIChatModels(reset: boolean): string[];
   export function testWebDAVURL(): string;
@@ -354,6 +355,23 @@ test("background terminal output marks the tab until activated", async () => {
   testDropSSH("tab-notify-b");
   await app.waitFor("id:tab-dot-offline-tab-notify-b");
   expect(app.shows("id:tab-dot-unread-tab-notify-b")).toBe(false);
+});
+
+test("switching tabs returns keyboard focus to the active terminal", async () => {
+  const app = await openWide();
+  await connectMockSession(app, "focus-a");
+  await connectMockSession(app, "focus-b");
+  await app.waitUntil(() => testTerminalFocused("focus-b"), { timeout: 5000 });
+
+  // Clicking a tab must focus that tab's terminal, not leave the keyboard on
+  // the tab strip or the previously active (hidden) terminal.
+  await app.press("id:tab-focus-a");
+  await app.waitUntil(() => testTerminalFocused("focus-a"), { timeout: 5000 });
+  expect(testTerminalFocused("focus-b")).toBe(false);
+
+  await app.press("id:tab-focus-b");
+  await app.waitUntil(() => testTerminalFocused("focus-b"), { timeout: 5000 });
+  expect(testTerminalFocused("focus-a")).toBe(false);
 });
 
 test("dragging tabs reorders both directions and updates the context menu", async () => {

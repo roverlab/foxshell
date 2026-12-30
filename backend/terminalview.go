@@ -72,17 +72,59 @@ type terminalSession struct {
 	// output burst raises OnOutput once; returning to the tab re-arms it.
 	active         atomic.Bool
 	outputNotified atomic.Bool
+	focused        atomic.Bool
 	onOutput       func()
+	// resizeScheduled coalesces view size changes into one deferred check.
+	resizeScheduled atomic.Bool
+	// resizeMu guards the latest grid requested by the mounted view and the
+	// grid already sent to the remote PTY.
+	resizeMu sync.Mutex
+	wantCols int
+	wantRows int
+	sentCols int
+	sentRows int
 }
 
 // Observe the borrowed pipe buffer instead of asking the emulator to clone
 // every output packet for a callback that only needs to know it arrived.
 func (s *terminalSession) Read(p []byte) (int, error) {
 	n, err := s.PipeReader.Read(p)
-	if n > 0 && s.onOutput != nil {
-		s.onOutput()
+	if n > 0 {
+		s.notifyOutput()
 	}
 	return n, err
+}
+
+func (s *terminalSession) notifyOutput() {
+	if s.onOutput == nil || s.active.Load() {
+		return
+	}
+	if !s.outputNotified.CompareAndSwap(false, true) {
+		return
+	}
+	s.onOutput()
+}
+
+// setActive records tab visibility. Returning to the foreground re-arms the
+// unread notification and flushes the grid the background view asked for.
+func (s *terminalSession) setActive(active bool) {
+	wasActive := s.active.Swap(active)
+	if !active {
+		return
+	}
+	s.outputNotified.Store(false)
+	if wasActive {
+		return
+	}
+	// Flush the pending grid off the UI thread: the SSH write can wait on
+	// transport flow control while the shell is flooding output.
+	go func() {
+		s.resizeMu.Lock()
+		defer s.resizeMu.Unlock()
+		if s.active.Load() {
+			_ = s.forwardResizeLocked()
+		}
+	}()
 }
 
 func (s *terminalSession) isClosed() bool {
@@ -117,13 +159,61 @@ func (s *terminalSession) Write(p []byte) (int, error) {
 }
 
 func (s *terminalSession) Resize(cols, rows int) error {
-	s.mu.Lock()
-	c := s.conn
-	s.mu.Unlock()
-	if c != nil {
-		return c.Resize(cols, rows)
+	if cols <= 0 || rows <= 0 {
+		return nil
+	}
+	s.resizeMu.Lock()
+	s.wantCols, s.wantRows = cols, rows
+	s.resizeMu.Unlock()
+	// A layout change mounts while tabs switch. Defer the remote resize a
+	// frame so a tab that just went to the background never receives it;
+	// resizing a background PTY sends SIGWINCH and its prompt repaint would
+	// look like new output. The active tab still gets the latest grid.
+	if s.resizeScheduled.CompareAndSwap(false, true) {
+		go func() {
+			time.Sleep(10 * time.Millisecond)
+			s.resizeScheduled.Store(false)
+			s.resizeMu.Lock()
+			defer s.resizeMu.Unlock()
+			if s.active.Load() {
+				_ = s.forwardResizeLocked()
+			}
+		}()
 	}
 	return nil
+}
+
+func (s *terminalSession) forwardResizeLocked() error {
+	if s.wantCols <= 0 || s.wantRows <= 0 || !s.active.Load() {
+		return nil
+	}
+	if s.wantCols == s.sentCols && s.wantRows == s.sentRows {
+		return nil
+	}
+	s.mu.Lock()
+	c := s.conn
+	closed := s.closed
+	s.mu.Unlock()
+	if c == nil || closed {
+		return nil
+	}
+	if err := c.Resize(s.wantCols, s.wantRows); err != nil {
+		return err
+	}
+	s.sentCols, s.sentRows = s.wantCols, s.wantRows
+	return nil
+}
+
+// resetSize prepares a freshly opened PTY: the previous connection's applied
+// grid is gone and the pending view size is sent if this tab is active.
+func (s *terminalSession) resetSize(cols, rows int) {
+	s.resizeMu.Lock()
+	defer s.resizeMu.Unlock()
+	s.sentCols, s.sentRows = 0, 0
+	if s.wantCols <= 0 || s.wantRows <= 0 {
+		s.wantCols, s.wantRows = cols, rows
+	}
+	_ = s.forwardResizeLocked()
 }
 
 func (s *terminalSession) attachTerm(t *bterm.Terminal) bool {
@@ -327,9 +417,6 @@ func (t Terminal) Render(cx *core.Scope) core.Node {
 				return
 			}
 			sess.onOutput = func() {
-				if onOutput == nil || sess.active.Load() || !sess.outputNotified.CompareAndSwap(false, true) {
-					return
-				}
 				cx.Post(func() {
 					if !sess.isClosed() {
 						onOutput()
@@ -364,7 +451,8 @@ func (t Terminal) Render(cx *core.Scope) core.Node {
 				}
 				sess.conn = conn
 				sess.mu.Unlock()
-				_ = conn.Resize(term.Size())
+				cols, rows := term.Size()
+				sess.resetSize(cols, rows)
 				handle := registerAIShell(tabKey, conn, host, port, username)
 				cx.Post(func() {
 					if !sess.isClosed() {
@@ -475,15 +563,27 @@ func (t Terminal) Render(cx *core.Scope) core.Node {
 	cx.Cleanup(unwatchTheme)
 	schemeRev, unwatchScheme := watchShellScheme(cx)
 	cx.Cleanup(unwatchScheme)
+	// Every tab's terminal stays mounted so background output keeps flowing.
+	// AutoFocus only reaches the view as it mounts; returning to an existing
+	// tab must move the keyboard focus here explicitly or Ctrl+C goes to the
+	// previously focused view instead of the visible shell.
+	focusRef := &bterm.Ref{}
+	wasActive := true
 	return core.Dynamic(func(cx *core.Scope) core.Node {
 		_ = schemeRev.Get()
 		isActive := true
 		if t.Active != nil {
 			isActive = t.Active()
 		}
-		sess.active.Store(isActive)
-		if isActive {
-			sess.outputNotified.Store(false)
+		becameActive := isActive && !wasActive
+		wasActive = isActive
+		sess.setActive(isActive)
+		if becameActive {
+			cx.Post(func() {
+				if sess.active.Load() {
+					focusRef.Focus()
+				}
+			})
 		}
 		if status.Get() == "ready" {
 			term := sess.getTerm()
@@ -494,10 +594,17 @@ func (t Terminal) Render(cx *core.Scope) core.Node {
 			}
 			darkTheme, lightTheme := shellSchemePair()
 			return uiterminal.View{
-				Terminal:            term,
-				TestID:              label,
-				Label:               "SSH 终端",
-				AutoFocus:           true,
+				Terminal:  term,
+				Ref:       focusRef,
+				TestID:    label,
+				Label:     "SSH 终端",
+				AutoFocus: isActive,
+				OnFocus: func() {
+					sess.focused.Store(true)
+				},
+				OnBlur: func() {
+					sess.focused.Store(false)
+				},
 				Font:                currentTerminalFont(),
 				Theme:               lightTheme,
 				DarkTheme:           darkTheme,
@@ -557,8 +664,16 @@ func emitTerminalOutputForTest(tabID, text string) {
 	sess := v.(*terminalSession)
 	if term := sess.getTerm(); term != nil && text != "" {
 		term.Feed([]byte(text))
-		sess.onOutput()
+		sess.notifyOutput()
 	}
+}
+
+func terminalFocusedForTest(tabID string) bool {
+	v, ok := terminalSessions.Load(strings.TrimSpace(tabID))
+	if !ok {
+		return false
+	}
+	return v.(*terminalSession).focused.Load()
 }
 
 func getTerminalFont(_ *core.Scope) string {
