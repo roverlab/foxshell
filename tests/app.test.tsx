@@ -4,6 +4,7 @@
 import { expect, open, test } from "nsgo/test";
 import { testDropSSH } from "xshell";
 import { loadAIConfig, loadAIChats, saveAIChats, saveAIConfig, testAIChatModels, testAIOpenCodeSessions, testSftpLocalDir, testSetSftpDelayMs, testSetPickDirectoryResult, testWebDAVURL, testS3Endpoint, saveKeys, saveSessions, loadSessions, saveSyncConfig, loadSyncConfig, syncPush, getTerminalFont, setTerminalFont, listTerminalFonts, appVersion } from "xshell";
+import { testEmitZmodemState } from "xshell";
 
 import { transferRoute } from "../ui/sftp/transfer";
 import { uiKey } from "../ui/data";
@@ -26,6 +27,7 @@ import {
   terminalAppearance,
 } from "../ui/terminal/appearance";
 import { aboutMenuItems, fileMenuItems } from "../ui/titlebarMenu";
+import { formatBytes, parseZmodemState, zmodemDetail, zmodemPercent, zmodemTitle } from "../ui/terminal/zmodem";
 
 declare module "xshell" {
   export function testDropSSH(id: string): void;
@@ -34,6 +36,7 @@ declare module "xshell" {
   export function testSftpLocalDir(): string;
   export function testSetSftpDelayMs(ms: number): void;
   export function testSetPickDirectoryResult(dir: string): void;
+  export function testEmitZmodemState(tabId: string, state: string): void;
   export function testAIOpenCodeSessions(reset?: boolean): string[];
   export function testAIChatModels(reset: boolean): string[];
   export function testWebDAVURL(): string;
@@ -5037,4 +5040,78 @@ test("README demo shows shell and AI assistant working together", async () => {
   await app.wait(1800);
 
   await app.screenshot("shell-and-ai");
+});
+
+test("zmodem state parsing and formatting helpers", () => {
+  expect(parseZmodemState("not json")).toBeNull();
+  expect(parseZmodemState("")).toBeNull();
+  expect(parseZmodemState(JSON.stringify({ kind: "upload", phase: "bogus" }))).toBeNull();
+  const parsed = parseZmodemState(
+    JSON.stringify({ id: 3, kind: "download", phase: "active", name: "a.bin", done: 2048, total: 8192, filesDone: 1, filesTotal: 3, speed: 512 }),
+  );
+  expect(parsed).not.toBeNull();
+  if (!parsed) return;
+  expect(parsed.kind).toBe("download");
+  expect(parsed.name).toBe("a.bin");
+  expect(formatBytes(0)).toBe("0 B");
+  expect(formatBytes(1536)).toBe("1.50 KB");
+  expect(formatBytes(5 * 1024 * 1024)).toBe("5.00 MB");
+  expect(zmodemPercent(parsed)).toBe(25);
+  expect(zmodemTitle(parsed)).toBe("正在接收");
+  expect(zmodemDetail(parsed)).toBe("2.00 KB / 8.00 KB · 25% · 512 B/s · 2/3");
+});
+
+test("terminal zmodem progress bar cancels and reports completion", async () => {
+  const app = await openWide();
+  await startMockSession(app, "zmodem-bar");
+
+  // Choosing files for rz.
+  testEmitZmodemState(
+    "zmodem-bar",
+    JSON.stringify({ id: 1, kind: "upload", phase: "picking", name: "", done: 0, total: 0, filesDone: 0, filesTotal: 0, speed: 0 }),
+  );
+  await app.waitFor("id:zmodem-bar");
+  await waitForText(app, "选择要上传的文件…");
+  expect(app.shows("id:zmodem-cancel")).toBe(true);
+
+  // Active upload: name, bytes, percentage, speed and file position.
+  testEmitZmodemState(
+    "zmodem-bar",
+    JSON.stringify({ id: 1, kind: "upload", phase: "active", name: "report.bin", done: 512 * 1024, total: 1024 * 1024, filesDone: 0, filesTotal: 2, speed: 128 * 1024 }),
+  );
+  await waitForText(app, "report.bin");
+  await waitForText(app, "50%");
+  await waitForText(app, "1/2");
+  expect(app.texts().some((t) => t.includes("512 KB / 1.00 MB"))).toBe(true);
+
+  // Pressing cancel while a transfer is active must not close the bar by itself.
+  await app.press("id:zmodem-cancel");
+  expect(app.shows("id:zmodem-bar")).toBe(true);
+
+  // A final event removes the bar and surfaces the result as a toast.
+  testEmitZmodemState(
+    "zmodem-bar",
+    JSON.stringify({ id: 1, kind: "upload", phase: "done", name: "report.bin", done: 1024 * 1024, total: 1024 * 1024, filesDone: 2, filesTotal: 2, speed: 0, message: "已上传 2 个文件" }),
+  );
+  await app.waitFor("id:zmodem-bar", { state: "gone" });
+  await waitForText(app, "已上传 2 个文件");
+
+  // An sz download state uses the download direction and formats its progress.
+  testEmitZmodemState(
+    "zmodem-bar",
+    JSON.stringify({ id: 2, kind: "download", phase: "active", name: "logs.tar.gz", done: 1024, total: 4096, filesDone: 0, filesTotal: 0, speed: 0 }),
+  );
+  await app.waitFor("id:zmodem-bar");
+  await waitForText(app, "正在接收");
+  await waitForText(app, "logs.tar.gz");
+  await waitForText(app, "25%");
+  // A malformed event is ignored and leaves the running bar intact.
+  testEmitZmodemState("zmodem-bar", "not json");
+  expect(app.shows("id:zmodem-bar")).toBe(true);
+  testEmitZmodemState(
+    "zmodem-bar",
+    JSON.stringify({ id: 2, kind: "download", phase: "error", name: "logs.tar.gz", done: 1024, total: 4096, filesDone: 0, filesTotal: 0, speed: 0, message: "接收失败：SSH 连接已断开。" }),
+  );
+  await app.waitFor("id:zmodem-bar", { state: "gone" });
+  await waitForText(app, "接收失败：SSH 连接已断开。");
 });

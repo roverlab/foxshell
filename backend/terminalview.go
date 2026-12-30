@@ -44,6 +44,9 @@ type Terminal struct {
 	OnReady func()
 	// OnDisconnected reports a shell exit while its tab is still mounted.
 	OnDisconnected func()
+	// OnZmodem streams JSON transfer state for terminal rz/sz (ZMODEM) so
+	// the interface can show progress and the final result.
+	OnZmodem func(state string)
 	// OnSizeChange reports the terminal's live grid, in columns and rows,
 	// whenever the mounted view lays it out at a new size.
 	OnSizeChange func(cols, rows int)
@@ -55,6 +58,7 @@ type terminalSession struct {
 	closed bool
 	conn   *sshConn
 	term   *bterm.Terminal
+	bridge *zmodemBridge
 	retry  chan struct{}
 	done   chan struct{}
 }
@@ -70,11 +74,17 @@ func (s *terminalSession) isClosed() bool {
 func (s *terminalSession) Write(p []byte) (int, error) {
 	s.mu.Lock()
 	c := s.conn
+	b := s.bridge
 	if s.retry != nil && len(p) == 1 && (p[0] == '\r' || p[0] == '\n') {
 		close(s.retry)
 		s.retry = nil
 	}
 	s.mu.Unlock()
+	if b != nil && b.handleInput(p) {
+		// A ZMODEM transfer owns the stream: keystrokes are dropped and
+		// Ctrl+C cancels, instead of corrupting the protocol data.
+		return len(p), nil
+	}
 	if c != nil {
 		// A write error must not stop the emulator's input queue permanently.
 		if _, err := c.Write(p); err != nil {
@@ -121,7 +131,11 @@ func (s *terminalSession) Close() error {
 	s.closed = true
 	close(s.done)
 	c := s.conn
+	b := s.bridge
 	s.mu.Unlock()
+	if b != nil {
+		b.shutdown()
+	}
 	_ = s.PipeReader.Close()
 	if c != nil {
 		_ = c.Close()
@@ -220,6 +234,7 @@ func (t Terminal) Render(cx *core.Scope) core.Node {
 	}
 	onReconnect := t.OnReconnect
 	onReady := t.OnReady
+	onZmodem := t.OnZmodem
 	onSizeChange := t.OnSizeChange
 
 	initialStatus, initialMessage := "need-password", ""
@@ -236,7 +251,25 @@ func (t Terminal) Render(cx *core.Scope) core.Node {
 	message := core.NewSignal(cx, initialMessage)
 	r, out := io.Pipe()
 	sess := &terminalSession{PipeReader: r, done: make(chan struct{})}
+	bridge := newZmodemBridge(out, func(ev zmodemEvent) {
+		if onZmodem == nil {
+			return
+		}
+		data, err := json.Marshal(ev)
+		if err != nil {
+			return
+		}
+		state := string(data)
+		cx.Post(func() { onZmodem(state) })
+	})
+	sess.bridge = bridge
+	if tabKey != "" {
+		zmodemBridges.Store(tabKey, bridge)
+	}
 	cx.Cleanup(func() {
+		if tabKey != "" {
+			zmodemBridges.CompareAndDelete(tabKey, bridge)
+		}
 		_ = sess.Close()
 		if term := sess.getTerm(); term != nil {
 			_ = term.Close()
@@ -305,7 +338,8 @@ func (t Terminal) Render(cx *core.Scope) core.Node {
 						}
 					}
 				})
-				_, _ = io.Copy(out, conn)
+				bridge.attach()
+				bridge.pump(conn)
 				unregisterAIShell(tabKey, handle)
 				sess.mu.Lock()
 				sess.conn = nil
@@ -448,7 +482,10 @@ func (t Terminal) Render(cx *core.Scope) core.Node {
 }
 
 func init() {
-	tsx.Register("xshell", map[string]core.Node{"Terminal": Terminal{}}, tsx.Event("OnSizeChange", "cols", "rows"))
+	tsx.Register("xshell", map[string]core.Node{"Terminal": Terminal{}},
+		tsx.Event("OnSizeChange", "cols", "rows"),
+		tsx.Event("OnZmodem", "state"),
+	)
 	tsx.RegisterFunctions("xshell", map[string]any{
 		"setShellTheme":           setShellTheme,
 		"setTerminalAppearance":   setTerminalAppearance,

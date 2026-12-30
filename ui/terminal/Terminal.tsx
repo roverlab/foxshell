@@ -3,12 +3,13 @@
 // and one quiet status line, restyled in shadcn/ui's compact neutral chrome.
 import { type AnimatedNode, type AnimatedValue, computed, createAnimatedValue, effect, signal, Text, untracked, View } from "nsgo";
 import { ContextMenu, MenuItem, MenuSeparator } from "nsgo/ui";
-import { Terminal as SshTerminal, sshLatency } from "xshell";
+import { cancelTerminalTransfer, Terminal as SshTerminal, sshLatency } from "xshell";
 import { C, EASE, FS, FONT_MONO, FONT_UI, motion, R, shadowSm, shadowXs } from "../theme";
 import { AUTH_KEY, type Session, type SSHKey, type Tab } from "../data";
 import { Icon, type IconName } from "../icons";
 import { Dot, EmptyHeading, IconTile, StatusBar, StatusField, StatusText, UiButton, WorkspaceBar } from "../ui";
 import { toast } from "../toast";
+import { parseZmodemState, zmodemDetail, zmodemIsRunning, zmodemPercent, zmodemTitle, type ZmodemState } from "./zmodem";
 
 /** Refresh intervals the status-bar latency field cycles through (ms). */
 const LATENCY_INTERVALS = [1000, 2000, 5000, 10000];
@@ -405,6 +406,7 @@ function TabTerminal(props: {
   onReconnect: () => void;
   onConnectionChange: (connected: boolean) => void;
   onSizeChange: (cols: number, rows: number) => void;
+  onZmodem: (state: string) => void;
 }) {
   const s = untracked(() => props.session());
   if (!s) return <View style={{ flexGrow: 1, width: "100%", height: "100%", backgroundColor: C.termBg }} />;
@@ -426,7 +428,83 @@ function TabTerminal(props: {
       onReady={() => props.onConnectionChange(true)}
       onDisconnected={() => props.onConnectionChange(false)}
       onSizeChange={(e) => props.onSizeChange(e.cols, e.rows)}
+      onZmodem={(e) => props.onZmodem(e.state)}
     />
+  );
+}
+
+// ZmodemBar shows the active terminal rz/sz transfer just above the status
+// bar: direction, file name, progress/speed and a cancel button.
+function ZmodemBar(props: { state: () => ZmodemState | null; onCancel: () => void }) {
+  return (
+    <If when={props.state() !== null}>
+      {() => {
+        const z = () => props.state() as ZmodemState;
+        return (
+          <View
+            testID="zmodem-bar"
+            style={{
+              flexShrink: 0,
+              flexDirection: "column",
+              backgroundColor: C.bgFoot,
+              borderTopWidth: 1,
+              borderTopColor: C.borderSoft,
+            }}
+          >
+            <View style={{ height: 30, flexDirection: "row", alignItems: "center", gap: 8, paddingLeft: 12, paddingRight: 8 }}>
+              <Icon name={z().kind === "upload" ? "upload" : "download"} size={13} color={C.textSecondary} />
+              <Text style={{ flexShrink: 0, fontFamily: FONT_UI, fontSize: 12, lineHeight: 16, color: C.textSecondary }}>
+                {zmodemTitle(z())}
+              </Text>
+              <If when={z().name !== ""}>
+                {() => (
+                  <Text
+                    testID="zmodem-name"
+                    style={{
+                      flexGrow: 1,
+                      minWidth: 0,
+                      numberOfLines: 1,
+                      textOverflow: "ellipsis",
+                      fontFamily: FONT_MONO,
+                      fontSize: 11,
+                      lineHeight: 16,
+                      color: C.text,
+                    }}
+                  >
+                    {z().name}
+                  </Text>
+                )}
+              </If>
+              <If when={z().name === ""}>{() => <View style={{ flexGrow: 1, minWidth: 0 }} />}</If>
+              <If when={zmodemDetail(z()) !== ""}>
+                {() => (
+                  <Text
+                    testID="zmodem-progress"
+                    style={{
+                      flexShrink: 0,
+                      fontFamily: FONT_MONO,
+                      fontSize: 11,
+                      lineHeight: 16,
+                      color: C.textMuted,
+                    }}
+                  >
+                    {zmodemDetail(z())}
+                  </Text>
+                )}
+              </If>
+              <UiButton testID="zmodem-cancel" label="取消" size="xs" variant="ghost" onPress={props.onCancel} />
+            </View>
+            <If when={z().total > 0}>
+              {() => (
+                <View style={{ height: 2, backgroundColor: C.borderSoft }}>
+                  <View style={{ height: 2, width: `${zmodemPercent(z())}%`, backgroundColor: C.accent }} />
+                </View>
+              )}
+            </If>
+          </View>
+        );
+      }}
+    </If>
   );
 }
 
@@ -537,6 +615,27 @@ export function TerminalPane(props: {
   const latencyMs = signal<number | null>(null);
   const latencyInterval = signal<number>(2000);
   const latencyCache = new Map<string, number>();
+  // ---- Terminal ZMODEM (rz/sz) transfer state ------------------------------
+  // Keyed by connection id. Running states drive the bar; final states report
+  // their message as a toast and clear the bar.
+  const zmodemByTab = signal<Record<string, ZmodemState>>({});
+  const handleZmodem = (tabId: string, raw: string) => {
+    const st = parseZmodemState(raw);
+    if (!st) return;
+    const next = { ...zmodemByTab() };
+    if (zmodemIsRunning(st)) {
+      if (!props.tabs().some((t) => t.id === tabId)) return;
+      next[tabId] = st;
+      zmodemByTab.set(next);
+      return;
+    }
+    const hadState = Object.prototype.hasOwnProperty.call(next, tabId);
+    delete next[tabId];
+    if (hadState) zmodemByTab.set(next);
+    if (!hadState || !props.tabs().some((t) => t.id === tabId)) return;
+    if (st.message) toast.show(st.message, st.phase === "done" ? "success" : st.phase === "error" ? "error" : "info");
+  };
+  const activeZmodem = (): ZmodemState | null => zmodemByTab()[activeConnId()] ?? null;
   const latencyText = (ms: number | null) => (ms === null ? "—" : `${ms} ms`);
   const latencyColor = (ms: number | null) => (ms === null ? C.textMuted : ms < 150 ? C.ok : ms < 400 ? C.warn : C.danger);
   const cycleLatencyInterval = () => {
@@ -691,6 +790,7 @@ export function TerminalPane(props: {
                       onReconnect={() => props.onReconnect(id)}
                       onConnectionChange={(isConnected) => props.onConnectionChange(id, isConnected)}
                       onSizeChange={(cols, rows) => rememberSize(id, cols, rows)}
+                      onZmodem={(state) => handleZmodem(id, state)}
                     />
                   </View>
                 );
@@ -699,6 +799,7 @@ export function TerminalPane(props: {
           )}
         </Each>
       </View>
+      <ZmodemBar state={activeZmodem} onCancel={() => cancelTerminalTransfer(activeConnId())} />
       {hasTabs() ? (
         <StatusBar
           testID="terminal-status"
