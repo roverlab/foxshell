@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -1051,11 +1052,29 @@ func TestAIExecShellEnvCommandConfirmAndStop(t *testing.T) {
 	}
 }
 
-func TestAICommandConfirmTokensRedactionAndAudit(t *testing.T) {
-	oldTTL := aiCommandConfirmTTL
-	aiCommandConfirmTTL = time.Minute
-	defer func() { aiCommandConfirmTTL = oldTTL }()
+func TestAICommandConfirmationWait(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		token, err := issueAIConfirmGrant("tab-wait", "conv", "unknowncmd", "host", 22, "user", "/tmp")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer invalidateAITabConfirmGrants("tab-wait")
+		time.Sleep(24 * time.Hour) // Virtual time, beyond even the maximum execution timeout.
+		other, err := issueAIConfirmGrant("tab-wait", "other", "unknowncmd", "host", 22, "user", "/tmp")
+		if err != nil {
+			t.Fatal(err)
+		}
+		revokeAIConfirmGrant(other)
+		if err := consumeAIConfirmGrant(other, "tab-wait", "other", "unknowncmd", "host", 22, "user", "/tmp"); err == nil {
+			t.Fatal("cancelled confirmation remained valid")
+		}
+		if err := consumeAIConfirmGrant(token, "tab-wait", "conv", "unknowncmd", "host", 22, "user", "/tmp"); err != nil {
+			t.Fatalf("confirmation failed after waiting: %v", err)
+		}
+	})
+}
 
+func TestAICommandConfirmTokensRedactionAndAudit(t *testing.T) {
 	tok, err := issueAIConfirmGrant("tab-c", "conv-c", "rm -rf /tmp/x", "host", 22, "user", "/tmp")
 	if err != nil {
 		t.Fatalf("issue grant: %v", err)
@@ -1078,17 +1097,6 @@ func TestAICommandConfirmTokensRedactionAndAudit(t *testing.T) {
 	if err := consumeAIConfirmGrant(tokWrong, "tab-c", "conv-c", "rm -rf /tmp/x", "host", 22, "user", "/tmp"); err == nil {
 		t.Fatal("mismatched grant was not burned")
 	}
-
-	aiCommandConfirmTTL = 10 * time.Millisecond
-	tokExpired, err := issueAIConfirmGrant("tab-c", "conv-c", "rm -rf /tmp/x", "host", 22, "user", "/tmp")
-	if err != nil {
-		t.Fatalf("issue expiring grant: %v", err)
-	}
-	time.Sleep(20 * time.Millisecond)
-	if err := consumeAIConfirmGrant(tokExpired, "tab-c", "conv-c", "rm -rf /tmp/x", "host", 22, "user", "/tmp"); err == nil || !strings.Contains(err.Error(), "过期") {
-		t.Fatalf("expired grant err = %v, want expiry error", err)
-	}
-	aiCommandConfirmTTL = time.Minute
 
 	raw := "password=hunter2\nAuthorization: Bearer abc.def.ghi\nAPI_KEY=topsecret\n-----BEGIN PRIVATE KEY-----\nMIIEsecret\n-----END PRIVATE KEY-----"
 	masked := redactSensitiveOutput(raw)

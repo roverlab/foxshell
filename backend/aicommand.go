@@ -16,13 +16,8 @@ import (
 	"time"
 )
 
-// Command execution safety limits. They are variables so tests can shorten
-// them without changing production defaults.
-var (
-	aiCommandConfirmTTL = 60 * time.Second
-	// aiCommandTimeoutForTest shortens the timeout in focused tests.
-	aiCommandTimeoutForTest time.Duration
-)
+// aiCommandTimeoutForTest shortens the execution timeout in focused tests.
+var aiCommandTimeoutForTest time.Duration
 
 const (
 	aiCommandOutputLimit = 1 << 20 // 1 MiB of captured PTY output per command
@@ -61,7 +56,6 @@ type aiConfirmGrant struct {
 	port           int
 	username       string
 	cwd            string
-	expiresAt      time.Time
 }
 
 var (
@@ -69,8 +63,8 @@ var (
 	aiConfirmGrants = map[string]aiConfirmGrant{}
 )
 
-// issueAIConfirmGrant records a short-lived, single-use grant bound to the
-// exact command, conversation, terminal tab and probed shell environment.
+// Pending grants are single-use and bound to the command and shell context.
+// Waiting for the user has no deadline; only execution is timed.
 func issueAIConfirmGrant(tabID, conversationID, command, host string, port int, username, cwd string) (string, error) {
 	tabID = strings.TrimSpace(tabID)
 	conversationID = strings.TrimSpace(conversationID)
@@ -85,16 +79,10 @@ func issueAIConfirmGrant(tabID, conversationID, command, host string, port int, 
 		return "", fmt.Errorf("无法生成命令确认凭证：%v", err)
 	}
 	token := base64.RawURLEncoding.EncodeToString(raw)
-	now := time.Now()
 	aiConfirmMu.Lock()
 	defer aiConfirmMu.Unlock()
-	for k, g := range aiConfirmGrants {
-		if !now.Before(g.expiresAt) {
-			delete(aiConfirmGrants, k)
-		}
-	}
 	if len(aiConfirmGrants) >= 1024 {
-		return "", errors.New("待确认的命令过多，请稍后再试。")
+		return "", errors.New("待确认的命令过多，请先处理已有的确认请求。")
 	}
 	aiConfirmGrants[token] = aiConfirmGrant{
 		commandHash:    sha256.Sum256([]byte(command)),
@@ -104,7 +92,6 @@ func issueAIConfirmGrant(tabID, conversationID, command, host string, port int, 
 		port:           port,
 		username:       username,
 		cwd:            cwd,
-		expiresAt:      now.Add(aiCommandConfirmTTL),
 	}
 	return token, nil
 }
@@ -121,10 +108,6 @@ func consumeAIConfirmGrant(token, tabID, conversationID, command, host string, p
 	g, ok := aiConfirmGrants[token]
 	if !ok {
 		return errors.New("确认凭证无效或已使用，必须经用户重新确认后才能执行。")
-	}
-	if !time.Now().Before(g.expiresAt) {
-		delete(aiConfirmGrants, token)
-		return errors.New("确认凭证已过期，必须经用户重新确认后才能执行。")
 	}
 	hash := sha256.Sum256([]byte(command))
 	if subtle.ConstantTimeCompare(hash[:], g.commandHash[:]) != 1 ||

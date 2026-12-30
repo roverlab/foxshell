@@ -1615,6 +1615,11 @@ func aiExecCommand(ctx context.Context, execID, tabID, conversationID, command, 
 	mode := normalizeAIExecutionMode(executionMode)
 	fullAccess := mode == AIExecutionModeFull
 	res = AIExecResult{Command: cmd, ExitCode: -1}
+	// Release pending grants even if execution fails before validation or
+	// the command no longer needs confirmation under the current policy.
+	if confirmationToken != "" {
+		defer revokeAIConfirmGrant(confirmationToken)
+	}
 	audit := AICommandAudit{
 		Time:           time.Now().UTC().Format(time.RFC3339Nano),
 		TabID:          tabID,
