@@ -1554,7 +1554,7 @@ func aiPrepareCommand(ctx context.Context, tabID, conversationID, command, execu
 	tabID = strings.TrimSpace(tabID)
 	conversationID = strings.TrimSpace(conversationID)
 	mode := normalizeAIExecutionMode(executionMode)
-	prep := AICommandPreparation{Risk: AICommandRisk{Level: "full_access"}}
+	prep := AICommandPreparation{Risk: newCommandRisk(riskFullAccess)}
 	if cmd == "" {
 		prep.Error = "命令不能为空。"
 		return prep
@@ -1568,9 +1568,8 @@ func aiPrepareCommand(ctx context.Context, tabID, conversationID, command, execu
 		return prep
 	}
 	if mode == AIExecutionModeAsk {
-		risk.Level = "confirm"
-		risk.RequiresConfirm = true
-		risk.Reasons = append([]string{"当前为手动确认模式：每条命令执行前都需要用户确认"}, risk.Reasons...)
+		reasons := append([]string{"当前为手动确认模式：每条命令执行前都需要用户确认"}, risk.Reasons...)
+		risk = newCommandRisk(riskConfirm, reasons...)
 	}
 	prep.Risk = risk
 	h := lookupAIShell(tabID)
@@ -1625,7 +1624,7 @@ func aiExecCommand(ctx context.Context, execID, tabID, conversationID, command, 
 		ExecutionMode:  mode,
 		RiskLevel:      "full_access",
 	}
-	risk := AICommandRisk{Level: "full_access"}
+	risk := newCommandRisk(riskFullAccess)
 	requiresConfirm := false
 	if !fullAccess {
 		risk = classifyCommandRiskWith(cmd, currentAIRiskOptions())
