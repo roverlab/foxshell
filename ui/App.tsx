@@ -698,6 +698,7 @@ function App() {
       sessionId: s.id,
       connId: id,
       connected: false,
+      hasUnreadOutput: false,
       connectKey: 0,
       fileConnectKey: 0,
       shellStarted: true,
@@ -709,8 +710,28 @@ function App() {
   };
 
   const onConnectionChange = (id: string, connected: boolean) => {
-    tabs.set(tabs().map((t) => (t.id === id ? { ...t, connected } : t)));
+    tabs.set(
+      tabs().map((t) =>
+        t.id === id
+          ? { ...t, connected, hasUnreadOutput: connected ? t.hasUnreadOutput : false }
+          : t,
+      ),
+    );
     if (connected) void ai.refreshEnv(id);
+  };
+
+  // Output from a background shell lights its tab until that tab is activated.
+  // The visible tab is deliberately ignored: its terminal already shows it.
+  const onTerminalOutput = (id: string) => {
+    if (id === activeId()) return;
+    const list = tabs();
+    if (!list.some((t) => t.id === id)) return;
+    if (list.some((t) => t.id === id && t.connected && t.hasUnreadOutput)) return;
+    tabs.set(
+      list.map((t) =>
+        t.id === id && t.connected && !t.hasUnreadOutput ? { ...t, hasUnreadOutput: true } : t,
+      ),
+    );
   };
 
   const addTab = (s: Session) => {
@@ -724,6 +745,9 @@ function App() {
 
   const activateTab = (id: string) => {
     const tab = tabs().find((t) => t.id === id);
+    if (tab?.hasUnreadOutput) {
+      tabs.set(tabs().map((t) => (t.id === id ? { ...t, hasUnreadOutput: false } : t)));
+    }
     activeId.set(id);
     touchTab(id);
     if (tab) selectSession(tab.sessionId);
@@ -1534,6 +1558,7 @@ function App() {
                 onClose={closeTab}
                 onReconnect={requestReconnect}
                 onConnectionChange={onConnectionChange}
+                onOutput={onTerminalOutput}
                 hidden={fileDualActive}
               />
             </View>

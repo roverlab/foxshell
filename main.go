@@ -47,6 +47,7 @@ func init() {
 		"chevron-down":                    lucide.ChevronDown,
 		"chevron-right":                   lucide.ChevronRight,
 		"chevron-up":                      lucide.ChevronUp,
+		"circle-alert":                    lucide.CircleAlert,
 		"circle-x":                        lucide.CircleX,
 		"clock":                           lucide.Clock,
 		"columns-2":                       lucide.Columns2,

@@ -114,7 +114,8 @@ func init() {
 			}
 			setPickDirectoryOverride(func() (string, error) { return dir, nil })
 		},
-		"testEmitZmodemState": emitZmodemEventForTest,
+		"testEmitZmodemState":    emitZmodemEventForTest,
+		"testEmitTerminalOutput": emitTerminalOutputForTest,
 	})
 }
 

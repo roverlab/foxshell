@@ -149,8 +149,7 @@ func (b *zmodemBridge) pump(conn zmodemShell) {
 	for {
 		n, err := conn.Read(buf)
 		if n > 0 {
-			chunk := append([]byte(nil), buf[:n]...)
-			if !b.deliver(conn, chunk) {
+			if !b.deliver(conn, buf[:n]) {
 				return
 			}
 		}
@@ -161,6 +160,7 @@ func (b *zmodemBridge) pump(conn zmodemShell) {
 	}
 }
 
+// chunk is borrowed until deliver returns. Only asynchronous transfers need a copy.
 func (b *zmodemBridge) deliver(conn zmodemShell, chunk []byte) bool {
 	b.mu.Lock()
 	for !b.closed && b.active != nil && b.active.queued > zmodemMaxQueue {
@@ -171,7 +171,7 @@ func (b *zmodemBridge) deliver(conn zmodemShell, chunk []byte) bool {
 		return false
 	}
 	if s := b.active; s != nil {
-		s.queue = append(s.queue, chunk)
+		s.queue = append(s.queue, bytes.Clone(chunk))
 		s.queued += len(chunk)
 		signalZmodem(s.notify)
 		b.mu.Unlock()
@@ -185,7 +185,7 @@ func (b *zmodemBridge) deliver(conn zmodemShell, chunk []byte) bool {
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &zmodemSession{
 		kind:    kind,
-		prefix:  prefix,
+		prefix:  bytes.Clone(prefix),
 		started: time.Now(),
 		conn:    conn,
 		ctx:     ctx,

@@ -57,6 +57,8 @@ export interface Tab {
   /** Runtime terminal connection owned by this tab. */
   connId: string;
   connected: boolean;
+  /** New shell output arrived while this tab was in the background. */
+  hasUnreadOutput: boolean;
   /** Bumped to remount the terminal and reconnect after credentials change. */
   connectKey: number;
   /** Bumped only for an explicit SFTP re-authentication of this tab. */

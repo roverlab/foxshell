@@ -4,7 +4,7 @@
 import { expect, open, test } from "nsgo/test";
 import { testDropSSH } from "xshell";
 import { loadAIConfig, loadAIChats, saveAIChats, saveAIConfig, testAIChatModels, testAIOpenCodeSessions, testSftpLocalDir, testSetSftpDelayMs, testSetPickDirectoryResult, testWebDAVURL, testS3Endpoint, saveKeys, saveSessions, loadSessions, saveSyncConfig, loadSyncConfig, syncPush, getTerminalFont, setTerminalFont, listTerminalFonts, appVersion } from "xshell";
-import { testEmitZmodemState } from "xshell";
+import { testEmitZmodemState, testEmitTerminalOutput } from "xshell";
 
 import { transferRoute } from "../ui/sftp/transfer";
 import { uiKey } from "../ui/data";
@@ -37,6 +37,7 @@ declare module "xshell" {
   export function testSetSftpDelayMs(ms: number): void;
   export function testSetPickDirectoryResult(dir: string): void;
   export function testEmitZmodemState(tabId: string, state: string): void;
+  export function testEmitTerminalOutput(tabId: string, text: string): void;
   export function testAIOpenCodeSessions(reset?: boolean): string[];
   export function testAIChatModels(reset: boolean): string[];
   export function testWebDAVURL(): string;
@@ -274,7 +275,7 @@ test("duplicating a session creates a new UUID copy with a name suffix", async (
 
 test("double clicking a saved session opens extra tabs with fresh terminals", async () => {
   const app = await openWide();
-  await startMockSession(app, "multi-open");
+  await connectMockSession(app, "multi-open");
   await app.waitFor("id:tab-multi-open");
   await app.waitFor("id:tab-dot-online-multi-open");
   expect(app.shows("id:terminal-empty")).toBe(false);
@@ -311,6 +312,48 @@ test("double clicking a saved session opens extra tabs with fresh terminals", as
   expect(app.shows("id:tab-multi-open-3")).toBe(true);
   expect(app.shows("id:tab-dot-online-multi-open-3")).toBe(true);
   expect(app.shows("id:terminal-multi-open-3")).toBe(true);
+});
+
+test("background terminal output marks the tab until activated", async () => {
+  const app = await openWide();
+  await connectMockSession(app, "tab-notify-a");
+  await connectMockSession(app, "tab-notify-b");
+
+  // Both tabs are online; the first one is brought back to the foreground.
+  await app.press("id:tab-tab-notify-a");
+  await app.waitFor("id:tab-dot-online-tab-notify-a");
+  await app.wait(150);
+
+  // Output from the background shell replaces its green dot with the blue
+  // unread marker while the foreground tab stays online.
+  testEmitTerminalOutput("tab-notify-b", "background output\r\n");
+  await app.waitFor("id:tab-dot-unread-tab-notify-b");
+  expect(app.shows("id:tab-dot-online-tab-notify-b")).toBe(false);
+  expect(app.shows("id:tab-dot-online-tab-notify-a")).toBe(true);
+  expect(app.shows("id:tab-dot-unread-tab-notify-a")).toBe(false);
+
+  // Output in the foreground never raises the unread state.
+  testEmitTerminalOutput("tab-notify-a", "foreground output\r\n");
+  await app.wait(150);
+  expect(app.shows("id:tab-dot-online-tab-notify-a")).toBe(true);
+  expect(app.shows("id:tab-dot-unread-tab-notify-a")).toBe(false);
+
+  // Activating the tab acknowledges the output and restores its green dot.
+  await app.press("id:tab-tab-notify-b");
+  await app.waitFor("id:tab-dot-online-tab-notify-b");
+  expect(app.shows("id:tab-dot-unread-tab-notify-b")).toBe(false);
+  await app.press("id:tab-tab-notify-a");
+  await app.waitFor("id:tab-dot-online-tab-notify-a");
+  expect(app.shows("id:tab-dot-online-tab-notify-b")).toBe(true);
+  expect(app.shows("id:tab-dot-unread-tab-notify-b")).toBe(false);
+
+  // A disconnected background tab keeps the offline dot even when its final
+  // output had already marked it unread.
+  testEmitTerminalOutput("tab-notify-b", "last output\r\n");
+  await app.waitFor("id:tab-dot-unread-tab-notify-b");
+  testDropSSH("tab-notify-b");
+  await app.waitFor("id:tab-dot-offline-tab-notify-b");
+  expect(app.shows("id:tab-dot-unread-tab-notify-b")).toBe(false);
 });
 
 test("dragging tabs reorders both directions and updates the context menu", async () => {
@@ -2131,12 +2174,15 @@ test("AI unloads an inactive session's history and discards an unowned new conve
   expect(app.value("id:ai-input")).toBe("draft owned by the closed tab");
   await app.press(`id:tab-close-${firstName}`);
   await app.waitFor(`id:tab-${firstName}`, { state: "gone" });
-  await app.waitFor("id:ai-empty");
-  expect(app.value("id:ai-input")).toBe("");
+  // With no tab left the AI panel is hidden; its draft disappears with it.
+  expect(app.shows("id:ai-panel")).toBe(false);
+  expect(app.shows("id:ai-input")).toBe(false);
 
   // Closing the first tab leaves it with no view, so its parsed history is
   // dropped. Opening a tab for it again reloads the saved conversation.
   await startMockSession(app, secondName);
+  await app.waitFor("id:ai-empty");
+  expect(app.value("id:ai-input")).toBe("");
   await app.press(`id:session-${firstName}`);
   await app.press(`id:session-${firstName}`);
   await app.waitFor(`id:tab-${firstName}`, { timeout: 8000 });
@@ -2856,6 +2902,7 @@ test("sync scope persists and restore scope is chosen independently", async () =
 
 test("execution mode setting applies to new conversations only", async () => {
   const app = await openWide();
+  await startMockSession(app, "ai-exec-default");
   await app.press("id:open-settings");
   await app.waitFor("id:ai-config-dialog");
   await app.press("id:ai-tab-exec");
@@ -5120,12 +5167,17 @@ test("README demo shows shell and AI assistant working together", async () => {
     storage: { "foxshell.groups": JSON.stringify([groupStaging, groupLab]) },
   });
   await app.waitFor("id:session-staging-api");
-  expect(app.value("id:ai-model-label")).toBe("deepseek-chat");
+  expect(app.shows("id:ai-panel")).toBe(false);
 
   // Double-clicking the saved connection opens a live terminal for it.
   await app.press("id:session-staging-api");
   await app.press("id:session-staging-api");
   await app.waitFor("id:tab-dot-online-staging-api", { timeout: 8000 });
+  // The tab starts with AI closed; the demo opens it explicitly.
+  expect(app.shows("id:ai-panel")).toBe(false);
+  await app.press("id:ai-toggle");
+  await app.waitFor("id:ai-panel");
+  expect(app.value("id:ai-model-label")).toBe("deepseek-chat");
   // Native input lands after the new tab's terminal and AI panel have taken
   // focus; wait for the opening animations instead of typing into a moving UI.
   await app.wait(700);

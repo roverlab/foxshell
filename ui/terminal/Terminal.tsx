@@ -40,6 +40,12 @@ function TabItem(props: {
   const dragging = signal(false);
   const t = () => props.tab();
   const active = () => props.active();
+  const dotState = (): "online" | "offline" | "unread" => {
+    const tab = t();
+    if (!tab.connected) return "offline";
+    if (!active() && tab.hasUnreadOutput) return "unread";
+    return "online";
+  };
   const index = () => props.tabs().findIndex((x) => x.id === t().id);
   const canCloseOthers = () => props.tabs().length > 1;
   const canCloseLeft = () => index() > 0;
@@ -74,13 +80,29 @@ function TabItem(props: {
         transitionTimingFunction: EASE,
       }}
     >
-      <Dot
-        testID={`tab-dot-${t().connected ? "online" : "offline"}-${t().id}`}
-        // Connection state keeps its own green/idle hue instead of inheriting
-        // the monochrome text accent (which would paint a stark white dot).
-        color={t().connected ? C.tabOnline : C.tabOffline}
-        size={6}
-      />
+      <View style={{ width: 14, height: 14, flexShrink: 0, alignItems: "center", justifyContent: "center" }}>
+        <If when={dotState() === "unread"}>
+          {() => (
+            <Icon
+              testID={`tab-dot-unread-${t().id}`}
+              name="circle-alert"
+              size={14}
+              color={C.info}
+            />
+          )}
+        </If>
+        <If when={dotState() !== "unread"}>
+          {() => (
+            <Dot
+              testID={`tab-dot-${dotState()}-${t().id}`}
+              // Connection state keeps its own green/idle hue instead of inheriting
+              // the monochrome text accent (which would paint a stark white dot).
+              color={dotState() === "online" ? C.tabOnline : C.tabOffline}
+              size={6}
+            />
+          )}
+        </If>
+      </View>
       <Text
         style={{
           numberOfLines: 1,
@@ -401,10 +423,12 @@ export function TabBar(props: {
 
 function TabTerminal(props: {
   tabId: string;
+  active: () => boolean;
   session: () => Session | null;
   keys: () => SSHKey[];
   onReconnect: () => void;
   onConnectionChange: (connected: boolean) => void;
+  onOutput: () => void;
   onSizeChange: (cols: number, rows: number) => void;
   onZmodem: (state: string) => void;
 }) {
@@ -424,9 +448,11 @@ function TabTerminal(props: {
       password={useKey ? "" : s.password}
       privateKey={key?.privateKey ?? ""}
       keyPassphrase={key?.passphrase ?? ""}
+      active={props.active()}
       onReconnect={() => props.onReconnect()}
       onReady={() => props.onConnectionChange(true)}
       onDisconnected={() => props.onConnectionChange(false)}
+      onOutput={props.onOutput}
       onSizeChange={(e) => props.onSizeChange(e.cols, e.rows)}
       onZmodem={(e) => props.onZmodem(e.state)}
     />
@@ -584,6 +610,7 @@ export function TerminalPane(props: {
   onClose: (id: string) => void;
   onReconnect: (tabId: string) => void;
   onConnectionChange: (tabId: string, connected: boolean) => void;
+  onOutput: (tabId: string) => void;
   /** Hidden in dual-pane file mode while every shell stays mounted. */
   hidden: () => boolean;
 }) {
@@ -785,10 +812,12 @@ export function TerminalPane(props: {
                   >
                     <TabTerminal
                       tabId={id}
+                      active={active}
                       session={() => props.resolveSession(sessionId)}
                       keys={props.keys}
                       onReconnect={() => props.onReconnect(id)}
                       onConnectionChange={(isConnected) => props.onConnectionChange(id, isConnected)}
+                      onOutput={() => props.onOutput(id)}
                       onSizeChange={(cols, rows) => rememberSize(id, cols, rows)}
                       onZmodem={(state) => handleZmodem(id, state)}
                     />

@@ -20,6 +20,7 @@ export type IconName =
   | "chevron-down"
   | "chevron-right"
   | "chevron-up"
+  | "circle-alert"
   | "circle-x"
   | "clock"
   | "columns-2"

@@ -12,14 +12,15 @@ import (
 	"time"
 
 	"golang.org/x/crypto/ssh"
+	ptyssh "golang.org/x/crypto/ssh/foxshell"
 )
 
 // sshConn adapts an SSH session's shell (run in a remote PTY) to the
 // io.ReadWriteCloser the terminal emulator reads and writes, and tells the
 // remote side the window size as the view changes.
 type sshConn struct {
-	client  *ssh.Client
-	session *ssh.Session
+	client  *ptyssh.Client
+	session *ptyssh.Session
 	stdin   io.WriteCloser
 	out     *io.PipeReader
 	outW    *io.PipeWriter
@@ -30,28 +31,31 @@ type sshConn struct {
 	display *terminalOutputFilter
 }
 
-// dialSSHClient opens a TCP connection to host:port and authenticates with a
-// private key when keyData is given (keyPass decrypts an encrypted key), or
-// with a password otherwise — never both, returning a ready SSH client that
-// the shell and SFTP sessions both build on.
+// Bulk transfers use the upstream 2 MiB SSH channel window.
 func dialSSHClient(host string, port int, user, password, keyData, keyPass string, timeout time.Duration) (*ssh.Client, error) {
+	auth, err := sshAuthMethods(password, keyData, keyPass)
+	if err != nil {
+		return nil, err
+	}
+	return dialAuthenticated(host, port, timeout, func(tcp net.Conn, addr string) (*ssh.Client, error) {
+		sc, chans, reqs, err := ssh.NewClientConn(tcp, addr, &ssh.ClientConfig{
+			User: user, Auth: auth, HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+		})
+		if err != nil {
+			return nil, err
+		}
+		return ssh.NewClient(sc, chans, reqs), nil
+	})
+}
+
+func dialAuthenticated[T any](host string, port int, timeout time.Duration, handshake func(net.Conn, string) (*T, error)) (*T, error) {
 	if timeout <= 0 {
 		timeout = 15 * time.Second
 	}
 	if port <= 0 {
 		port = 22
 	}
-	auth, err := sshAuthMethods(password, keyData, keyPass)
-	if err != nil {
-		return nil, err
-	}
 	addr := net.JoinHostPort(strings.TrimSpace(host), fmt.Sprintf("%d", port))
-	cfg := &ssh.ClientConfig{
-		User:            user,
-		Auth:            auth,
-		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
-		Timeout:         timeout,
-	}
 
 	tcp, err := net.DialTimeout("tcp", addr, timeout)
 	if err != nil {
@@ -59,13 +63,13 @@ func dialSSHClient(host string, port int, user, password, keyData, keyPass strin
 	}
 	// Bound the SSH handshake too: the dial timeout only covers TCP.
 	_ = tcp.SetDeadline(time.Now().Add(timeout))
-	sc, chans, reqs, err := ssh.NewClientConn(tcp, addr, cfg)
+	client, err := handshake(tcp, addr)
 	if err != nil {
 		_ = tcp.Close()
 		return nil, err
 	}
 	_ = tcp.SetDeadline(time.Time{})
-	return ssh.NewClient(sc, chans, reqs), nil
+	return client, nil
 }
 
 // sshAuthMethods builds the SSH auth list for exactly one credential: a
@@ -89,7 +93,36 @@ func sshAuthMethods(password, keyData, keyPass string) ([]ssh.AuthMethod, error)
 // dialSSH opens an SSH connection and starts the remote shell in a PTY,
 // ready for the terminal emulator.
 func dialSSH(host string, port int, user, password, keyData, keyPass string, timeout time.Duration) (*sshConn, error) {
-	client, err := dialSSHClient(host, port, user, password, keyData, keyPass, timeout)
+	// Bound the server's send credit at channel open, before output can
+	// accumulate in TCP or a downstream router. Do not throttle local reads.
+	var auth ptyssh.AuthMethod
+	switch {
+	case strings.TrimSpace(keyData) != "":
+		var signer ptyssh.Signer
+		var err error
+		if keyPass == "" {
+			signer, err = ptyssh.ParsePrivateKey([]byte(keyData))
+		} else {
+			signer, err = ptyssh.ParsePrivateKeyWithPassphrase([]byte(keyData), []byte(keyPass))
+		}
+		if err != nil {
+			return nil, errors.New(describeKeyError(err))
+		}
+		auth = ptyssh.PublicKeys(signer)
+	case strings.TrimSpace(password) != "":
+		auth = ptyssh.Password(password)
+	default:
+		return nil, errors.New("没有可用的登录凭据：请配置密码或私钥。")
+	}
+	client, err := dialAuthenticated(host, port, timeout, func(tcp net.Conn, addr string) (*ptyssh.Client, error) {
+		sc, chans, reqs, err := ptyssh.NewClientConn(tcp, addr, &ptyssh.ClientConfig{
+			User: user, Auth: []ptyssh.AuthMethod{auth}, HostKeyCallback: ptyssh.InsecureIgnoreHostKey(),
+		})
+		if err != nil {
+			return nil, err
+		}
+		return ptyssh.NewClient(sc, chans, reqs), nil
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -99,10 +132,10 @@ func dialSSH(host string, port int, user, password, keyData, keyPass string, tim
 		_ = client.Close()
 		return nil, err
 	}
-	modes := ssh.TerminalModes{
-		ssh.ECHO:          1,
-		ssh.TTY_OP_ISPEED: 14400,
-		ssh.TTY_OP_OSPEED: 14400,
+	modes := ptyssh.TerminalModes{
+		ptyssh.ECHO:          1,
+		ptyssh.TTY_OP_ISPEED: 14400,
+		ptyssh.TTY_OP_OSPEED: 14400,
 	}
 	if err := session.RequestPty("xterm-256color", 24, 80, modes); err != nil {
 		_ = session.Close()

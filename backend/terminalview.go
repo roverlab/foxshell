@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nsgo-dev/nsgo-tsx/pkg/tsx"
@@ -44,6 +45,12 @@ type Terminal struct {
 	OnReady func()
 	// OnDisconnected reports a shell exit while its tab is still mounted.
 	OnDisconnected func()
+	// Active reports whether this tab is currently visible. Background output
+	// reports through OnOutput once until the tab becomes active again.
+	Active func() bool
+	// OnOutput reports that new shell output arrived while this tab was in the
+	// background. The visible tab never raises it.
+	OnOutput func()
 	// OnZmodem streams JSON transfer state for terminal rz/sz (ZMODEM) so
 	// the interface can show progress and the final result.
 	OnZmodem func(state string)
@@ -61,6 +68,21 @@ type terminalSession struct {
 	bridge *zmodemBridge
 	retry  chan struct{}
 	done   chan struct{}
+	// active mirrors the tab visibility prop on the UI thread. A background
+	// output burst raises OnOutput once; returning to the tab re-arms it.
+	active         atomic.Bool
+	outputNotified atomic.Bool
+	onOutput       func()
+}
+
+// Observe the borrowed pipe buffer instead of asking the emulator to clone
+// every output packet for a callback that only needs to know it arrived.
+func (s *terminalSession) Read(p []byte) (int, error) {
+	n, err := s.PipeReader.Read(p)
+	if n > 0 && s.onOutput != nil {
+		s.onOutput()
+	}
+	return n, err
 }
 
 func (s *terminalSession) isClosed() bool {
@@ -234,6 +256,7 @@ func (t Terminal) Render(cx *core.Scope) core.Node {
 	}
 	onReconnect := t.OnReconnect
 	onReady := t.OnReady
+	onOutput := t.OnOutput
 	onZmodem := t.OnZmodem
 	onSizeChange := t.OnSizeChange
 
@@ -251,6 +274,7 @@ func (t Terminal) Render(cx *core.Scope) core.Node {
 	message := core.NewSignal(cx, initialMessage)
 	r, out := io.Pipe()
 	sess := &terminalSession{PipeReader: r, done: make(chan struct{})}
+	sess.active.Store(true)
 	bridge := newZmodemBridge(out, func(ev zmodemEvent) {
 		if onZmodem == nil {
 			return
@@ -265,10 +289,12 @@ func (t Terminal) Render(cx *core.Scope) core.Node {
 	sess.bridge = bridge
 	if tabKey != "" {
 		zmodemBridges.Store(tabKey, bridge)
+		terminalSessions.Store(tabKey, sess)
 	}
 	cx.Cleanup(func() {
 		if tabKey != "" {
 			zmodemBridges.CompareAndDelete(tabKey, bridge)
+			terminalSessions.CompareAndDelete(tabKey, sess)
 		}
 		_ = sess.Close()
 		if term := sess.getTerm(); term != nil {
@@ -299,6 +325,16 @@ func (t Terminal) Render(cx *core.Scope) core.Node {
 			if sess.isClosed() {
 				_ = conn.Close()
 				return
+			}
+			sess.onOutput = func() {
+				if onOutput == nil || sess.active.Load() || !sess.outputNotified.CompareAndSwap(false, true) {
+					return
+				}
+				cx.Post(func() {
+					if !sess.isClosed() {
+						onOutput()
+					}
+				})
 			}
 			term, err := bterm.New(bterm.Options{Conn: sess})
 			if err != nil {
@@ -441,6 +477,14 @@ func (t Terminal) Render(cx *core.Scope) core.Node {
 	cx.Cleanup(unwatchScheme)
 	return core.Dynamic(func(cx *core.Scope) core.Node {
 		_ = schemeRev.Get()
+		isActive := true
+		if t.Active != nil {
+			isActive = t.Active()
+		}
+		sess.active.Store(isActive)
+		if isActive {
+			sess.outputNotified.Store(false)
+		}
 		if status.Get() == "ready" {
 			term := sess.getTerm()
 			if term == nil {
@@ -485,6 +529,7 @@ func init() {
 	tsx.Register("xshell", map[string]core.Node{"Terminal": Terminal{}},
 		tsx.Event("OnSizeChange", "cols", "rows"),
 		tsx.Event("OnZmodem", "state"),
+		tsx.Event("OnOutput"),
 	)
 	tsx.RegisterFunctions("xshell", map[string]any{
 		"setShellTheme":           setShellTheme,
@@ -498,6 +543,22 @@ func init() {
 		"listTerminalFonts":       listTerminalFonts,
 		"terminalFontPlatform":    terminalFontPlatform,
 	})
+}
+
+// terminalSessions maps a tab key to its mounted terminal so test binaries can
+// feed output and signal the same notification as the real shell stream.
+var terminalSessions sync.Map
+
+func emitTerminalOutputForTest(tabID, text string) {
+	v, ok := terminalSessions.Load(strings.TrimSpace(tabID))
+	if !ok {
+		return
+	}
+	sess := v.(*terminalSession)
+	if term := sess.getTerm(); term != nil && text != "" {
+		term.Feed([]byte(text))
+		sess.onOutput()
+	}
 }
 
 func getTerminalFont(_ *core.Scope) string {

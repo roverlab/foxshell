@@ -2,6 +2,8 @@ module foxshell
 
 go 1.27.5
 
+replace golang.org/x/crypto/ssh/foxshell => ./third_party/shellssh
+
 tool (
 	github.com/nsgo-dev/nsgo-tsx/cmd/nsgo-tsx
 	github.com/nsgo-dev/nsgo/cmd/nsgo
@@ -14,6 +16,7 @@ require (
 	github.com/nsgo-dev/nsgo-tsx v0.2.1-0.20261227171718-d793a3d7d39f
 	github.com/pkg/sftp v1.13.13
 	golang.org/x/crypto v0.61.0
+	golang.org/x/crypto/ssh/foxshell v0.0.0
 	golang.org/x/net v0.64.0
 	golang.org/x/sys v0.51.0
 	mvdan.cc/sh/v3 v3.15.0

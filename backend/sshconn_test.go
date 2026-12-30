@@ -36,7 +36,8 @@ type testShell struct {
 	execFn func(command string) (output string, exitCode uint32)
 	// pty, when set, emulates the interactive shell protocol the AI
 	// assistant uses instead of echoing input.
-	pty *fakePTYShell
+	pty         *fakePTYShell
+	interactive func(ssh.Channel)
 }
 
 func startTestShell(t *testing.T, user, pass string) *testShell {
@@ -134,7 +135,12 @@ func (s *testShell) serveSession(ch ssh.Channel, requests <-chan *ssh.Request) {
 			go func() {
 				s.mu.Lock()
 				emu := s.pty
+				interactive := s.interactive
 				s.mu.Unlock()
+				if interactive != nil {
+					interactive(ch)
+					return
+				}
 				if emu != nil {
 					buf := make([]byte, 4096)
 					for {
