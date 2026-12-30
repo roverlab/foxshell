@@ -70,6 +70,8 @@ export interface Tab {
   fileMode: FilePanelMode;
   /** Dual local/remote pane visibility in the right-side file column. */
   fileLocalRight: boolean;
+  /** AI panel visibility owned independently by this connection tab. */
+  aiOpen: boolean;
 }
 
 export type FilePanelMode = "collapsed" | "right";

@@ -828,6 +828,78 @@ test("AI and SFTP are mutually exclusive in the right column", async () => {
   expect(app.shows("id:terminal-pane")).toBe(true);
 });
 
+test("all connection tabs start with panels closed and panels stay independent per tab", async () => {
+  const app = await openWide();
+  await connectMockSession(app, "panel-scope");
+  expect(app.shows("id:ai-panel")).toBe(false);
+  expect(app.shows("id:file-toolbar")).toBe(false);
+
+  // The first tab opens AI explicitly; this state belongs only to this tab.
+  await app.press("id:ai-toggle");
+  await app.waitFor("id:ai-panel");
+
+  // Second tab starts with neither the file panel nor the AI panel open.
+  await app.press("id:session-panel-scope");
+  await app.press("id:session-panel-scope");
+  await app.waitFor("id:tab-panel-scope-2");
+  await app.waitFor("id:tab-dot-online-panel-scope-2", { timeout: 8000 });
+  expect(app.shows("id:ai-panel")).toBe(false);
+  expect(app.shows("id:file-toolbar")).toBe(false);
+
+  // Opening AI in the second tab does not affect the first tab.
+  await app.press("id:ai-toggle");
+  await app.waitFor("id:ai-panel");
+  await app.press("id:tab-panel-scope");
+  await app.waitFor("id:ai-panel");
+  expect(app.shows("id:file-toolbar")).toBe(false);
+
+  // The first tab opens its own file panel and closes only its own AI panel.
+  await app.press("id:tool-sftp");
+  await app.waitFor("id:file-panel-panel-scope");
+  await app.waitFor("id:sftp-remote-entry-notes.txt");
+  expect(app.shows("id:ai-panel")).toBe(false);
+
+  // The second tab still shows its AI panel and no file panel.
+  await app.press("id:tab-panel-scope-2");
+  await app.waitFor("id:ai-panel");
+  expect(app.shows("id:file-toolbar")).toBe(false);
+
+  // Opening files in the second tab closes only that tab's AI panel.
+  await app.press("id:tool-sftp");
+  await app.waitFor("id:file-panel-panel-scope-2");
+  await app.waitFor("id:sftp-remote-entry-notes.txt");
+  expect(app.shows("id:ai-panel")).toBe(false);
+
+  // Switching back restores the first tab's open file panel; AI stays hidden.
+  await app.press("id:tab-panel-scope");
+  await app.waitFor("id:file-panel-panel-scope");
+  expect(app.shows("id:ai-panel")).toBe(false);
+
+  // Reopening AI in the first tab collapses only its own file panel.
+  await app.press("id:ai-toggle");
+  await app.waitFor("id:ai-panel");
+  expect(app.shows("id:file-panel-panel-scope")).toBe(false);
+  expect(app.shows("id:file-toolbar")).toBe(false);
+
+  // The second tab's file panel is untouched.
+  await app.press("id:tab-panel-scope-2");
+  await app.waitFor("id:file-panel-panel-scope-2");
+  expect(app.shows("id:ai-panel")).toBe(false);
+
+  // Closing every tab removes the AI panel entirely; the AI toggle cannot
+  // open a panel without a connection tab to attach it to.
+  await app.press("id:tab-close-panel-scope-2");
+  await app.waitFor("id:tab-panel-scope-2", { state: "gone" });
+  await app.press("id:tab-close-panel-scope");
+  await app.waitFor("id:tab-panel-scope", { state: "gone" });
+  expect(app.shows("id:ai-panel")).toBe(false);
+  expect(app.shows("id:file-toolbar")).toBe(false);
+  await app.press("id:ai-toggle");
+  await app.waitFor("id:toast");
+  expect(hasText(app, "没有可用的连接：请先打开一个连接标签。")).toBe(true);
+  expect(app.shows("id:ai-panel")).toBe(false);
+});
+
 test("multiple connection tabs keep independent file workspaces for the same server", async () => {
   const app = await openWide();
   await startMockSession(app, "file-split-tab");
@@ -969,7 +1041,7 @@ async function configureMockAI(app: TestApp, model: string) {
   await app.waitFor("id:ai-config-dialog", { state: "gone" });
 }
 
-async function startMockSession(app: TestApp, name: string) {
+async function connectMockSession(app: TestApp, name: string) {
   await fillSession(app, {
     name,
     host: "127.0.0.1",
@@ -980,6 +1052,10 @@ async function startMockSession(app: TestApp, name: string) {
   await app.press("id:dialog-connect");
   await app.waitFor("id:new-session-dialog", { state: "gone" });
   await app.waitFor(`id:tab-dot-online-${name}`, { timeout: 8000 });
+}
+
+async function startMockSession(app: TestApp, name: string) {
+  await connectMockSession(app, name);
   if (!app.shows("id:ai-panel")) {
     await app.press("id:ai-toggle");
     await app.waitFor("id:ai-panel");
@@ -1026,6 +1102,8 @@ test("available models scroll within settings", async () => {
 
 test("AI panel collapses, configures providers, searches models and picks the chat model", async () => {
   const app = await openWide();
+  // The AI panel needs an owning connection tab.
+  await startMockSession(app, "ai-provider-config");
   await app.waitFor("id:ai-panel");
   expect(app.shows("id:ai-empty")).toBe(true);
 
@@ -1203,6 +1281,12 @@ test("AI panel collapses, configures providers, searches models and picks the ch
 
   // Reopening the app restores providers and the chat model choice.
   const reopened = await openWide();
+  await reopened.waitFor("id:session-ai-provider-config");
+  await reopened.press("id:session-ai-provider-config");
+  await reopened.press("id:session-ai-provider-config");
+  await reopened.waitFor("id:tab-ai-provider-config", { timeout: 8000 });
+  expect(reopened.shows("id:ai-panel")).toBe(false);
+  await reopened.press("id:ai-toggle");
   await reopened.waitFor("id:ai-panel");
   await reopened.waitUntil(() => hasText(reopened, "backup-model"));
   await reopened.press("id:ai-model-picker-btn");
@@ -1319,6 +1403,8 @@ test("AI remembers the last selected model for new chats without changing existi
   await reopened.press("id:session-ai-model-binding");
   await reopened.press("id:session-ai-model-binding");
   await reopened.waitFor("id:tab-ai-model-binding", { timeout: 8000 });
+  expect(reopened.shows("id:ai-panel")).toBe(false);
+  await reopened.press("id:ai-toggle");
   await reopened.waitFor("id:ai-panel");
   await reopened.waitUntil(() => reopened.value("id:ai-model-label") === "mock-tool");
   await reopened.press("id:ai-session-btn");
@@ -1717,6 +1803,12 @@ test("cloned tabs open fresh terminals and keep saved history but not the active
   expect(app.shows("id:terminal-ai-copy-source")).toBe(true);
   expect(app.shows("id:terminal-ai-copy-source-2")).toBe(true);
 
+  // The cloned tab defaults to both the file panel and the AI panel closed.
+  expect(app.shows("id:ai-panel")).toBe(false);
+  expect(app.shows("id:file-toolbar")).toBe(false);
+  await app.press("id:ai-toggle");
+  await app.waitFor("id:ai-panel");
+
   // The clone starts with its own empty current conversation, not the active
   // H2 used by the original tab.
   expect(app.shows("id:ai-empty")).toBe(true);
@@ -1912,6 +2004,9 @@ test("AI conversation history and drafts survive restarts while each launch star
   await reopened.press(`id:session-${name}`);
   await reopened.press(`id:session-${name}`);
   await reopened.waitFor(`id:tab-${name}`, { timeout: 8000 });
+  expect(reopened.shows("id:ai-panel")).toBe(false);
+  await reopened.press("id:ai-toggle");
+  await reopened.waitFor("id:ai-panel");
   await reopened.waitFor("id:ai-empty");
   expect(reopened.shows("id:ai-empty")).toBe(true);
   await reopened.press("id:ai-session-btn");
@@ -1998,6 +2093,10 @@ test("clicking a sidebar connection does not change the AI conversation; switchi
   // Opening and activating a tab for it switches the AI conversation.
   await app.press(`id:session-${second}`);
   await app.waitFor(`id:tab-${second}`, { timeout: 8000 });
+  // A second connection tab starts with the AI panel closed.
+  expect(app.shows("id:ai-panel")).toBe(false);
+  await app.press("id:ai-toggle");
+  await app.waitFor("id:ai-panel");
   await app.waitFor("id:ai-empty");
   expect(hasText(app, "Mock 回复：first tab question")).toBe(false);
 
@@ -2084,6 +2183,9 @@ test("AI history sorts by last conversation time and loads more in pages within 
   await reopened.press(`id:session-${name}`);
   await reopened.press(`id:session-${name}`);
   await reopened.waitFor(`id:tab-${name}`, { timeout: 8000 });
+  expect(reopened.shows("id:ai-panel")).toBe(false);
+  await reopened.press("id:ai-toggle");
+  await reopened.waitFor("id:ai-panel");
   await reopened.waitFor("id:ai-empty");
   await reopened.press("id:ai-session-btn");
   await reopened.waitFor("id:ai-session-menu");
@@ -2148,6 +2250,9 @@ test("AI long conversations keep a bounded transcript window and load older page
   await reopened.press(`id:session-${name}`);
   await reopened.press(`id:session-${name}`);
   await reopened.waitFor(`id:tab-${name}`, { timeout: 8000 });
+  expect(reopened.shows("id:ai-panel")).toBe(false);
+  await reopened.press("id:ai-toggle");
+  await reopened.waitFor("id:ai-panel");
   await reopened.waitFor("id:ai-empty");
   await reopened.press("id:ai-session-btn");
   await reopened.waitFor("id:ai-session-menu");
@@ -2459,7 +2564,8 @@ test("AI execution settings configure max steps, dev/null handling and blacklist
 
   // Settings survive a restart; restore defaults for the other tests.
   const reopened = await openWide();
-  await reopened.waitFor("id:ai-panel");
+  await reopened.waitFor("id:terminal-empty");
+  expect(reopened.shows("id:ai-panel")).toBe(false);
   await reopened.press("id:open-settings");
   await reopened.waitFor("id:ai-config-dialog");
   await reopened.press("id:ai-tab-exec");
@@ -2605,7 +2711,8 @@ test("appearance settings keep only display mode", async () => {
 
   await app.press("id:ai-config-close");
   await app.waitFor("id:ai-config-dialog", { state: "gone" });
-  expect(app.shows("id:ai-panel")).toBe(true);
+  // With no connection tab open the AI panel stays hidden.
+  expect(app.shows("id:ai-panel")).toBe(false);
 
   // The title-bar quick switch toggles light/dark and persists the mode.
   await app.press("id:titlebar-theme-toggle");
@@ -3512,20 +3619,16 @@ test("main page follows the static HTML chrome, icons and footer menus", async (
   await app.waitFor("id:sidebar");
   expect(app.shows("id:sidebar-brand")).toBe(true);
 
-  // Right AI panel header offers history, new conversation and close; its 38px
-  // header, message area and 32px status bar remain.
-  expect(app.shows("id:ai-session-btn")).toBe(true);
-  expect(app.shows("id:ai-session-new")).toBe(true);
-  expect(app.shows("id:ai-panel-close")).toBe(true);
-  await app.press("id:ai-panel-close");
-  await app.waitFor("id:ai-panel", { state: "gone" });
+  // With no connection tab open, the AI panel is not attached and stays hidden;
+  // the AI toggle cannot open it without a tab.
+  expect(app.shows("id:ai-panel")).toBe(false);
+  expect(app.shows("id:ai-session-btn")).toBe(false);
+  expect(app.shows("id:ai-session-new")).toBe(false);
+  expect(app.shows("id:ai-panel-close")).toBe(false);
   await app.press("id:ai-toggle");
-  await app.waitFor("id:ai-panel");
-  // No conversation yet: the 32px status bar stays as an empty slot.
-  expect(app.shows("id:ai-statusbar")).toBe(true);
-  expect(app.shows("id:ai-stats")).toBe(false);
-  expect(app.shows("id:ai-tokens")).toBe(false);
-  expect(app.shows("id:ai-context")).toBe(false);
+  await app.waitFor("id:toast");
+  expect(hasText(app, "没有可用的连接：请先打开一个连接标签。")).toBe(true);
+  expect(app.shows("id:ai-panel")).toBe(false);
 });
 
 test("brand marks use the embedded fox artwork in the sidebar and About", async () => {
@@ -3705,6 +3808,7 @@ test("closing the window with an open tab asks before ending the app", async () 
 
 test("sidebar and AI panel resizers drag and persist widths", async () => {
   const app = await openWide();
+  await startMockSession(app, "panel-resize-scope");
   await app.waitFor("id:ai-panel");
   const read = () => JSON.parse(app.storage()["foxshell.layout"] ?? "{}") as { sidebarWidth?: number; aiWidth?: number };
   const start = read();

@@ -391,6 +391,14 @@ function App() {
   const patchTab = (id: string, patch: Partial<Tab>) => {
     tabs.set(tabs().map((t) => (t.id === id ? { ...t, ...patch } : t)));
   };
+  const activeAiOpen = (): boolean => {
+    const t = currentTab();
+    return t ? t.aiOpen : false;
+  };
+  const setActiveAiOpen = (open: boolean) => {
+    const t = currentTab();
+    if (t) patchTab(t.id, { aiOpen: open });
+  };
 
   // Most-recently-used bookkeeping for tabs of the same saved session. It is
   // used to pick which existing file workspace to activate.
@@ -474,7 +482,13 @@ function App() {
     const online = matching.find((t) => t.connected);
     return (online ?? matching[0]).id;
   };
-  const ai = createAIController({ sessionId: aiSessionId, viewId: aiViewId, execTabId: aiExecTabId });
+  const ai = createAIController({
+    sessionId: aiSessionId,
+    viewId: aiViewId,
+    execTabId: aiExecTabId,
+    panelOpen: activeAiOpen,
+    setPanelOpen: setActiveAiOpen,
+  });
 
   // Showing or hiding the right-side AI/SFTP panel resizes the terminal column
   // by layout alone. Nudge mounted terminals to redraw at their new width so
@@ -668,6 +682,7 @@ function App() {
   const newTab = (s: Session): Tab => {
     tabSeq += 1;
     const list = tabs();
+    // Every new tab starts with neither the file panel nor the AI panel open.
     const used = new Set(list.map((t) => t.id));
     const base = uiKey(s.name, "session");
     let id = base;
@@ -689,6 +704,7 @@ function App() {
       fileOpened: false,
       fileMode: "collapsed",
       fileLocalRight: false,
+      aiOpen: false,
     };
   };
 
@@ -1231,24 +1247,21 @@ function App() {
     if (reuseTabId) {
       const target = tabs().find((t) => t.id === reuseTabId);
       if (target && target.sessionId === s.id) {
-        patchTab(target.id, { fileOpened: true, fileMode: "right", shellStarted: true });
-        ai.setPanelOpen(false);
+        patchTab(target.id, { fileOpened: true, fileMode: "right", shellStarted: true, aiOpen: false });
         activateTab(target.id);
         return;
       }
     }
     const cur = currentTab();
     if (cur && cur.sessionId === s.id) {
-      patchTab(cur.id, { fileOpened: true, fileMode: "right", shellStarted: true });
-      ai.setPanelOpen(false);
+      patchTab(cur.id, { fileOpened: true, fileMode: "right", shellStarted: true, aiOpen: false });
       activateTab(cur.id);
       relayoutSoon();
       return;
     }
     const recent = mostRecentTabForSession(s.id);
     if (recent) {
-      patchTab(recent.id, { fileOpened: true, fileMode: "right", shellStarted: true });
-      ai.setPanelOpen(false);
+      patchTab(recent.id, { fileOpened: true, fileMode: "right", shellStarted: true, aiOpen: false });
       activateTab(recent.id);
       relayoutSoon();
       return;
@@ -1259,13 +1272,13 @@ function App() {
       shellStarted: true,
       fileOpened: true,
       fileMode: "right",
+      aiOpen: false,
     };
     tabs.set([...tabs(), fileTab]);
     activeId.set(fileTab.id);
     touchTab(fileTab.id);
     selectSession(s.id);
     ai.onTabActivated(fileTab.id);
-    ai.setPanelOpen(false);
     relayoutSoon();
   };
 
@@ -1284,8 +1297,7 @@ function App() {
         requestFileAuth(s, tab.id, "right");
         return;
       }
-      patchTab(tab.id, { fileOpened: true, fileMode: "right", shellStarted: true });
-      ai.setPanelOpen(false);
+      patchTab(tab.id, { fileOpened: true, fileMode: "right", shellStarted: true, aiOpen: false });
     } else {
       // Collapsing SFTP hides the right column completely; it does not
       // implicitly switch to AI.
@@ -1297,14 +1309,17 @@ function App() {
   // AI and SFTP share the right column: opening AI collapses SFTP, while
   // collapsing either one leaves the right column empty.
   const toggleAiPanel = () => {
-    if (!ai.panelOpen()) {
-      const tab = currentTab();
-      if (tab && filePanelActive()) patchTab(tab.id, { fileMode: "collapsed" });
-      ai.setPanelOpen(true);
+    const tab = currentTab();
+    if (!tab) {
+      toast.show("没有可用的连接：请先打开一个连接标签。", "info");
+      return;
+    }
+    if (!tab.aiOpen) {
+      patchTab(tab.id, { aiOpen: true, fileMode: "collapsed" });
       relayoutSoon();
       return;
     }
-    ai.setPanelOpen(false);
+    patchTab(tab.id, { aiOpen: false });
     relayoutSoon();
   };
 

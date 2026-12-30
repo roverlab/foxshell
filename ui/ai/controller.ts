@@ -62,6 +62,10 @@ export interface AIContext {
   viewId: () => string;
   /** Terminal tab able to execute commands for that saved server session. */
   execTabId: (sessionId: string) => string;
+  /** Whether the AI panel is open for the active view. */
+  panelOpen: () => boolean;
+  /** Open or close the AI panel for the active view only. */
+  setPanelOpen: (open: boolean) => void;
 }
 
 interface ViewState {
@@ -116,7 +120,6 @@ export function createAIController(ctx: AIContext): AIController {
   const launchSelection = { providerId: stored.cfg.chatProvider, model: stored.cfg.chatModel };
   const configSig = signal<AIConfigData>(stored.cfg);
   const configErrorSig = signal(stored.error);
-  const panelOpenSig = signal(true);
   const configOpenSig = signal(false);
   const confirmSig = signal<AIConfirmRequest | null>(null);
   const chatsSig = signal<Record<string, AIConversation[]>>({});
@@ -1588,7 +1591,7 @@ export function createAIController(ctx: AIContext): AIController {
     configError: configErrorSig,
     executionMode: currentExecutionMode,
     setExecutionMode,
-    panelOpen: panelOpenSig,
+    panelOpen: () => ctx.panelOpen(),
     configOpen: configOpenSig,
     confirm: confirmSig,
     input: () => activeConversation()?.draft ?? "",
@@ -1615,8 +1618,8 @@ export function createAIController(ctx: AIContext): AIController {
       if (!sid || !viewId) return [];
       return visibleConversations(viewId, sid).sort((a, b) => b.updatedAt - a.updatedAt);
     },
-    togglePanel: () => panelOpenSig.set(!panelOpenSig()),
-    setPanelOpen: (open: boolean) => panelOpenSig.set(open),
+    togglePanel: () => ctx.setPanelOpen(!ctx.panelOpen()),
+    setPanelOpen: (open: boolean) => ctx.setPanelOpen(open),
     openConfig,
     closeConfig,
     reloadConfig,
