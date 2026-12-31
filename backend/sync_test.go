@@ -573,7 +573,7 @@ func TestSyncConfigIgnoresRetiredGitLabConfig(t *testing.T) {
 		"provider": "gitlab",
 		"token":    "glpat-legacy",
 		"gistId":   "6",
-		"baseUrl":  "https://git.palidin.io",
+		"baseUrl":  "https://git.demo.com",
 		"password": "old-password",
 	})
 	if err != nil {

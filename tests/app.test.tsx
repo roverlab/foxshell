@@ -377,6 +377,22 @@ test("switching tabs returns keyboard focus to the active terminal", async () =>
   expect(testTerminalFocused("focus-a")).toBe(false);
 });
 
+test("background output cannot steal focus during repeated tab switches", async () => {
+  const app = await openWide();
+  await connectMockSession(app, "focus-flood-a");
+  await connectMockSession(app, "focus-flood-b");
+
+  await app.press("id:tab-focus-flood-a");
+  await app.waitUntil(() => testTerminalFocused("focus-flood-a"), { timeout: 5000 });
+
+  for (let i = 0; i < 8; i += 1) {
+    testEmitTerminalOutput("focus-flood-b", `background output ${i}\r\n`);
+    await app.press("id:tab-focus-flood-a");
+    await app.waitUntil(() => testTerminalFocused("focus-flood-a"), { timeout: 5000 });
+    expect(testTerminalFocused("focus-flood-b")).toBe(false);
+  }
+});
+
 test("dragging tabs reorders both directions and updates the context menu", async () => {
   const app = await openWide();
   for (const name of ["drag-a", "drag-long-name", "drag-c"]) {

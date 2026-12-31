@@ -20,6 +20,7 @@ function TabItem(props: {
   tab: () => Tab;
   tabs: () => Tab[];
   active: () => boolean;
+  hasUnreadOutput: () => boolean;
   transferText: () => string;
   onMeasure: (width: number) => void;
   offset: () => AnimatedNode | number;
@@ -43,7 +44,7 @@ function TabItem(props: {
   const dotState = (): "online" | "offline" | "unread" => {
     const tab = t();
     if (!tab.connected) return "offline";
-    if (!active() && tab.hasUnreadOutput) return "unread";
+    if (!active() && props.hasUnreadOutput()) return "unread";
     return "online";
   };
   const index = () => props.tabs().findIndex((x) => x.id === t().id);
@@ -209,6 +210,7 @@ const TAB_GAP = 3;
 function TabStrip(props: {
   tabs: () => Tab[];
   activeId: () => string;
+  hasUnreadOutput: (id: string) => boolean;
   transferText?: (id: string) => string;
   onMove?: (id: string, to: number) => void;
   onActivate: (id: string) => void;
@@ -286,6 +288,7 @@ function TabStrip(props: {
           tab={() => props.tabs().find((x) => x.id === tab.id) ?? tab}
           tabs={props.tabs}
           active={() => props.activeId() === tab.id}
+          hasUnreadOutput={() => props.hasUnreadOutput(tab.id)}
           transferText={() => (props.transferText ? props.transferText(tab.id) : "")}
           onMeasure={(width) => widths.set(tab.id, width)}
           offset={() => preview().get(tab.id) ?? 0}
@@ -362,6 +365,7 @@ function TabBarAction(props: {
 export function TabBar(props: {
   tabs: () => Tab[];
   activeId: () => string;
+  hasUnreadOutput: (id: string) => boolean;
   transferText: (id: string) => string;
   onMove: (id: string, to: number) => void;
   onActivate: (id: string) => void;
@@ -381,6 +385,7 @@ export function TabBar(props: {
       <TabStrip
         tabs={props.tabs}
         activeId={props.activeId}
+        hasUnreadOutput={props.hasUnreadOutput}
         transferText={props.transferText}
         onMove={props.onMove}
         onActivate={props.onActivate}
@@ -875,5 +880,5 @@ export function TabStripOnly(props: {
   onCloseRight: (id: string) => void;
   onAdd: () => void;
 }) {
-  return <TabStrip {...props} />;
+  return <TabStrip {...props} hasUnreadOutput={() => false} />;
 }

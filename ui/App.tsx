@@ -236,6 +236,7 @@ function App() {
   const stored = readStoredSessions();
   const tabs = signal<Tab[]>([]);
   const activeId = signal("");
+  const unreadOutput = signal<Record<string, boolean>>({});
   const sessions = signal<Session[]>(stored.list);
   const keys = signal<SSHKey[]>(readStoredKeys());
   // A cold start has no open tab and nothing selected; only the saved sessions
@@ -713,10 +714,15 @@ function App() {
     tabs.set(
       tabs().map((t) =>
         t.id === id
-          ? { ...t, connected, hasUnreadOutput: connected ? t.hasUnreadOutput : false }
+          ? { ...t, connected }
           : t,
       ),
     );
+    if (!connected && unreadOutput()[id]) {
+      const next = { ...unreadOutput() };
+      delete next[id];
+      unreadOutput.set(next);
+    }
     if (connected) void ai.refreshEnv(id);
   };
 
@@ -726,7 +732,7 @@ function App() {
     if (id === activeId()) return;
     const list = tabs();
     if (!list.some((t) => t.id === id)) return;
-    if (list.some((t) => t.id === id && t.connected && t.hasUnreadOutput)) return;
+    if (unreadOutput()[id]) return;
     // Do not mutate the tab tree from inside the native terminal output
     // callback.  That callback can run while the active terminal is handling
     // a key event; synchronously reconciling the tab bar may make the native
@@ -734,8 +740,8 @@ function App() {
     setTimeout(() => {
       const current = tabs();
       if (id === activeId()) return;
-      if (!current.some((t) => t.id === id && t.connected && !t.hasUnreadOutput)) return;
-      tabs.set(current.map((t) => (t.id === id ? { ...t, hasUnreadOutput: true } : t)));
+      if (!current.some((t) => t.id === id && t.connected) || unreadOutput()[id]) return;
+      unreadOutput.set({ ...unreadOutput(), [id]: true });
     }, 0);
   };
 
@@ -750,8 +756,10 @@ function App() {
 
   const activateTab = (id: string) => {
     const tab = tabs().find((t) => t.id === id);
-    if (tab?.hasUnreadOutput) {
-      tabs.set(tabs().map((t) => (t.id === id ? { ...t, hasUnreadOutput: false } : t)));
+    if (unreadOutput()[id]) {
+      const next = { ...unreadOutput() };
+      delete next[id];
+      unreadOutput.set(next);
     }
     activeId.set(id);
     touchTab(id);
@@ -1494,6 +1502,7 @@ function App() {
             <TabBar
             tabs={tabs}
             activeId={activeId}
+            hasUnreadOutput={(id) => !!unreadOutput()[id]}
             transferText={transferText}
             onMove={moveTab}
             onActivate={activateTab}
