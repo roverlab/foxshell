@@ -15,8 +15,14 @@ export function UsageRing(props: { pct: () => number; size?: number }) {
   const c = size / 2;
   const r = c - 1;
   const end = createAnimatedValue(-Math.PI / 2);
+  let lastPct: number | null = null;
   effect(() => {
     const p = Math.max(0, Math.min(1, props.pct()));
+    // The AI composer updates the conversation draft on every keystroke. The
+    // status bar is rendered from that same conversation, so avoid restarting
+    // the ring animation when the committed usage percentage did not change.
+    if (lastPct === p) return;
+    lastPct = p;
     void end.timing(-Math.PI / 2 + Math.PI * 2 * p, { duration: 240, easing: "easeOut" });
   });
   return (

@@ -727,11 +727,16 @@ function App() {
     const list = tabs();
     if (!list.some((t) => t.id === id)) return;
     if (list.some((t) => t.id === id && t.connected && t.hasUnreadOutput)) return;
-    tabs.set(
-      list.map((t) =>
-        t.id === id && t.connected && !t.hasUnreadOutput ? { ...t, hasUnreadOutput: true } : t,
-      ),
-    );
+    // Do not mutate the tab tree from inside the native terminal output
+    // callback.  That callback can run while the active terminal is handling
+    // a key event; synchronously reconciling the tab bar may make the native
+    // view relinquish focus even though only a background tab changed.
+    setTimeout(() => {
+      const current = tabs();
+      if (id === activeId()) return;
+      if (!current.some((t) => t.id === id && t.connected && !t.hasUnreadOutput)) return;
+      tabs.set(current.map((t) => (t.id === id ? { ...t, hasUnreadOutput: true } : t)));
+    }, 0);
   };
 
   const addTab = (s: Session) => {

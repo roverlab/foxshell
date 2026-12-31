@@ -3,7 +3,7 @@
 // 输入区（执行模式 + 模型 + 发送），以及 30px 底部统计栏（轮次 / Token / 上下文）；
 // 历史浮层可按对话名称搜索并切换/删除对话。底部不显示「AI 正在生成回复…」等状态文字；
 // 当前对话还没有消息时统计栏只保留空白占位。
-import { Clipboard, effect, signal, Scroll, Text, View } from "nsgo";
+import { Clipboard, effect, signal, Scroll, Text, untracked, View } from "nsgo";
 import type { YNode } from "nsgo";
 import { Input } from "nsgo/base";
 import { Select } from "nsgo/ui";
@@ -16,6 +16,7 @@ import { uiKey } from "../data";
 import { AIEntryView, SuggestionCard, UsageRing } from "./entries";
 import {
   AI_EXECUTION_MODES,
+  blankUsage,
   CONTEXT_WINDOW,
   fmtTok,
   normalizeExecutionMode,
@@ -538,9 +539,27 @@ function AIPanelOpen(props: { ai: AIController }) {
     const w = windowInfo();
     return w.browsing ? `${activeCid()}:${w.start}:${w.end}` : "";
   };
-  const turnsCount = () => st().turnsCount;
-  const stepsCount = () => st().stepsCount;
-  const contextPct = () => Math.min(1, st().usage.lastPrompt / CONTEXT_WINDOW);
+  // Only publish changed statistics, never a draft or partial streaming update.
+  const statsSnapshot = signal<{ hasEntries: boolean; turns: number; steps: number; usage: AIUsageStat }>({
+    hasEntries: false,
+    turns: 0,
+    steps: 0,
+    usage: blankUsage(),
+  });
+  effect(() => {
+    const current = st();
+    const previous = untracked(() => statsSnapshot());
+    const hasEntries = current.entryCount > 0;
+    if (!hasEntries && !previous.hasEntries) return;
+    const { turnsCount: turns, stepsCount: steps, usage } = current.busy && current.beforeTurn ? current.beforeTurn : current;
+    if (previous.hasEntries === hasEntries && previous.turns === turns && previous.steps === steps && previous.usage === usage) return;
+    statsSnapshot.set({ hasEntries, turns, steps, usage });
+  });
+  const showStats = () => statsSnapshot().hasEntries;
+  const turnsCount = () => statsSnapshot().turns;
+  const stepsCount = () => statsSnapshot().steps;
+  const usage = () => statsSnapshot().usage;
+  const contextPct = () => Math.min(1, usage().lastPrompt / CONTEXT_WINDOW);
 
   const sessionsOpen = signal(false);
   const sessionQuery = signal("");
@@ -1329,19 +1348,20 @@ function AIPanelOpen(props: { ai: AIController }) {
 
       {/* 底部统计栏：仅显示轮次统计、Token、上下文；不显示生成状态文字，空对话仅保留空白占位 */}
       <StatusBar testID="ai-statusbar" style={{ gap: 6, paddingLeft: 10, paddingRight: 10 }}>
-        {entries().length > 0 ? (
+        <If when={showStats()}>
+          {() => (
           <>
             <StatsPill
               turns={turnsCount}
               steps={stepsCount}
-              tokPerSec={() => st().usage.tokPerSec}
+              tokPerSec={() => usage().tokPerSec}
               active={() => popActive() === "stats"}
               onEnter={() => hoverPopover("stats")}
               onLeave={() => leavePopover("stats")}
               onToggle={() => togglePopover("stats")}
             />
             <TokenPill
-              usage={() => st().usage}
+              usage={usage}
               active={() => popActive() === "tokens"}
               onEnter={() => hoverPopover("tokens")}
               onLeave={() => leavePopover("tokens")}
@@ -1349,30 +1369,31 @@ function AIPanelOpen(props: { ai: AIController }) {
             />
             <ContextPill
               pct={contextPct}
-              usage={() => st().usage}
+              usage={usage}
               active={() => popActive() === "context"}
               onEnter={() => hoverPopover("context")}
               onLeave={() => leavePopover("context")}
               onToggle={() => togglePopover("context")}
             />
           </>
-        ) : null}
+          )}
+        </If>
       </StatusBar>
 
       {/* 统计详情浮层挂在面板根级定位，避免被 StatusBar/面板的 overflow: hidden 裁切；
           悬停时预览，点击后固定，点击浮层外关闭。 */}
-      {entries().length > 0 && popPinned() !== null ? (
+      {showStats() && popPinned() !== null ? (
         <View
           testID="ai-stats-backdrop"
           onPress={closePopovers}
           style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: M.statusH, zIndex: 24 }}
         />
       ) : null}
-      {entries().length > 0 && popActive() === "stats" ? (
-        <StatsPopover turns={turnsCount} steps={stepsCount} tokPerSec={() => st().usage.tokPerSec} />
+      {showStats() && popActive() === "stats" ? (
+        <StatsPopover turns={turnsCount} steps={stepsCount} tokPerSec={() => usage().tokPerSec} />
       ) : null}
-      {entries().length > 0 && popActive() === "tokens" ? <TokenPopover usage={() => st().usage} /> : null}
-      {entries().length > 0 && popActive() === "context" ? <ContextPopover pct={contextPct} usage={() => st().usage} /> : null}
+      {showStats() && popActive() === "tokens" ? <TokenPopover usage={usage} /> : null}
+      {showStats() && popActive() === "context" ? <ContextPopover pct={contextPct} usage={usage} /> : null}
 
       {/* click-away layers */}
       {sessionsOpen() ? (

@@ -324,11 +324,14 @@ test("background terminal output marks the tab until activated", async () => {
   await app.press("id:tab-tab-notify-a");
   await app.waitFor("id:tab-dot-online-tab-notify-a");
   await app.wait(150);
+  await app.waitUntil(() => testTerminalFocused("tab-notify-a"), { timeout: 5000 });
 
   // Output from the background shell replaces its green dot with the blue
   // unread marker while the foreground tab stays online.
   testEmitTerminalOutput("tab-notify-b", "background output\r\n");
   await app.waitFor("id:tab-dot-unread-tab-notify-b");
+  expect(testTerminalFocused("tab-notify-a")).toBe(true);
+  expect(testTerminalFocused("tab-notify-b")).toBe(false);
   expect(app.shows("id:tab-dot-online-tab-notify-b")).toBe(false);
   expect(app.shows("id:tab-dot-online-tab-notify-a")).toBe(true);
   expect(app.shows("id:tab-dot-unread-tab-notify-a")).toBe(false);
@@ -1646,6 +1649,16 @@ test("AI token statistics include the system prompt", async () => {
   await sendAIMessage(app, "stream-usage");
   await waitForText(app, "用量回复");
   await waitIdle(app);
+
+  // Draft edits must keep the last response's cache and context percentages.
+  const percentages = () => app.texts().filter((text) => /^\d+%$/.test(text)).join(",");
+  const reported = percentages();
+  expect(reported).toContain("51%");
+  expect(reported).toContain("2%");
+  await app.type("id:ai-input", "下一条未发送的消息");
+  expect(percentages()).toBe(reported);
+  await app.clear("id:ai-input");
+  expect(percentages()).toBe(reported);
 
   // The provider reports 2,000 prompt + 12 completion tokens. Its prompt
   // count already covers the system prompt; the popover shows that share as

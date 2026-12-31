@@ -195,6 +195,8 @@ export interface AIConversation {
   updatedAt: number;
 
   busy: boolean;
+  /** Runtime-only status bar values while this conversation is generating. */
+  beforeTurn?: Pick<AIConversation, "turnsCount" | "stepsCount" | "usage">;
   phase: string;
   streamId: string;
   execId: string;

@@ -1443,6 +1443,7 @@ export function createAIController(ctx: AIContext): AIController {
         draft: "",
         agentSessionId,
         busy: true,
+        beforeTurn: { turnsCount: c.turnsCount, stepsCount: c.stepsCount, usage: c.usage },
         phase: "正在准备请求…",
         streamId: "",
         execId: "",
