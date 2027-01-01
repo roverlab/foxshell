@@ -7,7 +7,6 @@ import { Clipboard, effect, signal, Scroll, Text, untracked, View } from "nsgo";
 import type { YNode } from "nsgo";
 import { Input } from "nsgo/base";
 import { Select } from "nsgo/ui";
-import { aiPause } from "xshell";
 import { C, EASE, FIELD_H, FS, FONT_MONO, FONT_UI, M, motion, R, scrollTheme, shadowMenu, shadowXs } from "../theme";
 import { Icon } from "../icons";
 import { EmptyHeading, enterStyle, FieldBox, fieldFocusStyle, INPUT_TEXT, SectionLabel, StatusBar, StatusField, StatusText, UiButton, UiIconButton, WorkspaceBar, WorkspaceTitle } from "../ui";
@@ -592,8 +591,7 @@ function AIPanelOpen(props: { ai: AIController }) {
   });
   let conversationNode: YNode | null = null;
   let inputNode: YNode | null = null;
-  let lastContextKey = contextKey();
-  let lastHistoryKey = "";
+  const pageKey = () => `${contextKey()}:${historyKey()}`;
   let lastSessionId = ai.sessionId();
 
   // ---- Selection copy chip -------------------------------------------------
@@ -668,46 +666,18 @@ function AIPanelOpen(props: { ai: AIController }) {
     if (next !== composerHeight()) composerHeight.set(next);
   };
 
+  // A new page gets a fresh viewport. Never reuse a long page's offset for a
+  // short page, or race native layout with a fixed-delay scroll request.
+  let lastPageKey = "";
   effect(() => {
-    const key = contextKey();
-    if (key === lastContextKey) return;
-    lastContextKey = key;
-    followLatest = true;
+    const key = pageKey();
+    if (key === lastPageKey) return;
+    lastPageKey = key;
+    followLatest = !windowInfo().browsing;
+    scrollOffsetY = 0;
+    cancelSettle();
+    pendingSel = null;
     selChip.set(null);
-    stickToLatest();
-    void aiPause(24)
-      .then(() => {
-        if (contextKey() === key) stickToLatest();
-      })
-      .catch(() => {});
-  });
-
-  // History pages replace each other: after a page loads, show the end of that
-  // page (adjacent to what was just read); returning to the live tail follows
-  // the newest messages again. Live appends do not change this key, so a user
-  // who scrolled up in the tail is not yanked back down.
-  effect(() => {
-    const key = historyKey();
-    if (key === lastHistoryKey) return;
-    const wasBrowsing = lastHistoryKey !== "";
-    lastHistoryKey = key;
-    if (key !== "") {
-      followLatest = false;
-      selChip.set(null);
-      void aiPause(24)
-        .then(() => {
-          if (historyKey() === key) stickToLatest();
-        })
-        .catch(() => {});
-    } else if (wasBrowsing) {
-      followLatest = true;
-      selChip.set(null);
-      void aiPause(24)
-        .then(() => {
-          if (historyKey() === "") stickToLatest();
-        })
-        .catch(() => {});
-    }
   });
 
   effect(() => {
@@ -1003,6 +973,10 @@ function AIPanelOpen(props: { ai: AIController }) {
         </View>
       ) : (
         <View style={{ position: "relative", flexGrow: 1, minHeight: 0, flexDirection: "column" }}>
+          <Each of={[pageKey()]} key={(key) => key}>
+            {() => {
+              let firstLayout = true;
+              return (
           <Scroll
             testID="ai-conversation-scroll"
             scrollbar={scrollTheme()}
@@ -1058,7 +1032,8 @@ function AIPanelOpen(props: { ai: AIController }) {
               }}
               onLayout={({ bounds }) => {
                 contentWidth.set(bounds.size.width);
-                if (followLatest) stickToLatest();
+                if (firstLayout || followLatest) stickToLatest();
+                firstLayout = false;
               }}
               style={
                 {
@@ -1144,6 +1119,9 @@ function AIPanelOpen(props: { ai: AIController }) {
               ) : null}
             </View>
           </Scroll>
+              );
+            }}
+          </Each>
           {selChip() ? (
             <View
               testID="ai-selection-copy"

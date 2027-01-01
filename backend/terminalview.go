@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nsgo-dev/nsgo-tsx/pkg/tsx"
+	"github.com/nsgo-dev/nsgo/base"
 	bterm "github.com/nsgo-dev/nsgo/base/terminal"
 	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/icons/lucide"
@@ -73,6 +74,7 @@ type terminalSession struct {
 	active         atomic.Bool
 	outputNotified atomic.Bool
 	focused        atomic.Bool
+	focus          func()
 	onOutput       func()
 	// resizeScheduled coalesces view size changes into one deferred check.
 	resizeScheduled atomic.Bool
@@ -84,6 +86,13 @@ type terminalSession struct {
 	sentCols int
 	sentRows int
 }
+
+// activeTerminal is the single terminal that is allowed to own native
+// keyboard focus.  Background terminal views stay mounted for their
+// scrollback, so a stale native input sink can still emit a focus event after
+// its tab was hidden.  Keeping the active session here lets that event be
+// redirected immediately instead of leaving focus on a different tab.
+var activeTerminal atomic.Pointer[terminalSession]
 
 // Observe the borrowed pipe buffer instead of asking the emulator to clone
 // every output packet for a callback that only needs to know it arrived.
@@ -110,8 +119,15 @@ func (s *terminalSession) notifyOutput() {
 func (s *terminalSession) setActive(active bool) {
 	wasActive := s.active.Swap(active)
 	if !active {
+		// The terminal remains mounted in background tabs, and hiding its
+		// container does not always produce a native blur event. Clear the
+		// ownership marker explicitly so a background tab can never remain
+		// eligible to receive shell input.
+		s.focused.Store(false)
+		activeTerminal.CompareAndSwap(s, nil)
 		return
 	}
+	activeTerminal.Store(s)
 	s.outputNotified.Store(false)
 	if wasActive {
 		return
@@ -136,6 +152,14 @@ func (s *terminalSession) isClosed() bool {
 // Keep the emulator and scrollback alive across SSH EOF. Only the focused
 // terminal's input stream can acknowledge a disconnect, never a global key.
 func (s *terminalSession) Write(p []byte) (int, error) {
+	// A mounted background terminal can retain a native input sink focus for a
+	// frame when its containing tab is hidden.  Never let that stale sink write
+	// into its SSH session: only the currently active tab is allowed to consume
+	// keyboard input. Returning len(p) keeps the input widget responsive while
+	// making the inactive tab an absolute input no-op.
+	if !s.active.Load() {
+		return len(p), nil
+	}
 	s.mu.Lock()
 	c := s.conn
 	b := s.bridge
@@ -340,6 +364,8 @@ func (t Terminal) Render(cx *core.Scope) core.Node {
 	if label == "" {
 		label = "terminal"
 	}
+	terminalBarID.Provide(cx, label+"-scrollbar")
+	cx.SetScrollbars(terminalBars{})
 	tabKey := strings.TrimSpace(t.TabID)
 	if tabKey == "" {
 		tabKey = label
@@ -382,6 +408,9 @@ func (t Terminal) Render(cx *core.Scope) core.Node {
 		terminalSessions.Store(tabKey, sess)
 	}
 	cx.Cleanup(func() {
+		sess.active.Store(false)
+		sess.focused.Store(false)
+		activeTerminal.CompareAndSwap(sess, nil)
 		if tabKey != "" {
 			zmodemBridges.CompareAndDelete(tabKey, bridge)
 			terminalSessions.CompareAndDelete(tabKey, sess)
@@ -568,6 +597,13 @@ func (t Terminal) Render(cx *core.Scope) core.Node {
 	// tab must move the keyboard focus here explicitly or Ctrl+C goes to the
 	// previously focused view instead of the visible shell.
 	focusRef := &bterm.Ref{}
+	sess.focus = focusRef.Focus
+	// The dynamic view below is rebuilt whenever the tab visibility or the
+	// terminal scheme changes, and a Dynamic disposes the scope it built with.
+	// Focus requests must be posted on this component scope, which outlives
+	// those rebuilds; posting on the dynamic scope drops them during the
+	// multiple updates a tab switch and background AI streaming trigger.
+	focusScope := cx
 	wasActive := true
 	return core.Dynamic(func(cx *core.Scope) core.Node {
 		_ = schemeRev.Get()
@@ -579,7 +615,7 @@ func (t Terminal) Render(cx *core.Scope) core.Node {
 		wasActive = isActive
 		sess.setActive(isActive)
 		if becameActive {
-			cx.Post(func() {
+			focusScope.Post(func() {
 				if sess.active.Load() {
 					focusRef.Focus()
 				}
@@ -599,8 +635,19 @@ func (t Terminal) Render(cx *core.Scope) core.Node {
 				TestID:    label,
 				Label:     "SSH 终端",
 				AutoFocus: isActive,
+				// Background terminals remain mounted for independent scrollback,
+				// but must not be able to accept keyboard focus or input.
+				ReadOnly: !isActive,
 				OnFocus: func() {
-					sess.focused.Store(true)
+					if sess.active.Load() {
+						sess.focused.Store(true)
+						return
+					}
+					// A hidden tab's native input sink may still report focus for
+					// one frame. Redirect it to the currently active terminal.
+					if active := activeTerminal.Load(); active != nil && active != sess && active.focus != nil {
+						active.focus()
+					}
 				},
 				OnBlur: func() {
 					sess.focused.Store(false)
@@ -608,7 +655,7 @@ func (t Terminal) Render(cx *core.Scope) core.Node {
 				Font:                currentTerminalFont(),
 				Theme:               lightTheme,
 				DarkTheme:           darkTheme,
-				Padding:             bterm.Padding{X: core.Points(8), Y: core.Points(6)},
+				Padding:             bterm.Padding{X: core.Points(12), Y: core.Points(6)},
 				AllowClipboardWrite: true,
 				OnSizeChange:        onSizeChange,
 				MenuItemLeading:     terminalMenuItemLeading,
@@ -630,6 +677,30 @@ func (t Terminal) Render(cx *core.Scope) core.Node {
 			}
 		})
 	})
+}
+
+// The terminal owns its Scroll. NSGo's surface-wide factory must leave other
+// views alone, including views that rely on their platform indicator.
+var terminalBarID = core.NewKey("foxshell.terminal.scrollbar", "")
+
+type terminalBars struct{}
+
+func (terminalBars) Scrollbar(cx *core.Scope, target *core.Ref, horizontal bool) core.Node {
+	id := terminalBarID.Use(cx)
+	if horizontal || id == "" {
+		return nil
+	}
+	return base.Scrollbar{
+		TestID: id, Label: "终端滚动条",
+		Scroll:         func() *core.Ref { return target },
+		Mode:           func() base.ScrollbarMode { return base.ScrollbarAlways },
+		MinThumbLength: func() core.Points { return 36 },
+		Style: core.Style{
+			Position: core.Absolute, Top: core.Pt(0), Bottom: core.Pt(0), Right: core.Pt(0),
+			Width: core.Pt(12), Padding: core.All(2),
+		},
+		ThumbStyle: core.Style{Background: core.RGB(0x888888), CornerRadius: 4},
+	}
 }
 
 func init() {

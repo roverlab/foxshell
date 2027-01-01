@@ -315,6 +315,18 @@ test("double clicking a saved session opens extra tabs with fresh terminals", as
   expect(app.shows("id:terminal-multi-open-3")).toBe(true);
 });
 
+test("terminal scrollback keeps a draggable scrollbar after output stops", async () => {
+  const app = await openWide();
+  await connectMockSession(app, "scroll-box");
+  testEmitTerminalOutput("scroll-box", "scrollback line\r\n".repeat(300));
+  const bar = "id:terminal-scroll-box-scrollbar";
+  await app.waitFor(bar);
+  await app.wait(1200);
+  expect(app.shows(bar)).toBe(true);
+  await app.drag(bar, { x: 0, y: 180 });
+  expect(testTerminalFocused("scroll-box")).toBe(true);
+});
+
 test("background terminal output marks the tab until activated", async () => {
   const app = await openWide();
   await connectMockSession(app, "tab-notify-a");
@@ -391,6 +403,33 @@ test("background output cannot steal focus during repeated tab switches", async 
     await app.waitUntil(() => testTerminalFocused("focus-flood-a"), { timeout: 5000 });
     expect(testTerminalFocused("focus-flood-b")).toBe(false);
   }
+});
+
+test("background AI streaming does not steal focus from another tab shell", async () => {
+  const app = await openWide();
+  await configureMockAI(app, "mock-tool");
+  await connectMockSession(app, "ai-focus-a");
+  await connectMockSession(app, "ai-focus-b");
+  await app.press("id:tab-ai-focus-a");
+  await app.press("id:ai-toggle");
+  await app.waitFor("id:ai-panel");
+  await sendAIMessage(app, "stream-report");
+  await app.waitUntil(() => hasText(app, "我使用的"), { timeout: 4000 });
+  await app.press("id:tab-ai-focus-b");
+  await app.waitUntil(() => testTerminalFocused("ai-focus-b"), { timeout: 5000 });
+  for (let i = 0; i < 10; i += 1) {
+    await app.wait(80);
+    expect(testTerminalFocused("ai-focus-b")).toBe(true);
+    expect(testTerminalFocused("ai-focus-a")).toBe(false);
+  }
+  // Returning to the streaming tab gives its own shell focus, not the composer.
+  await app.press("id:tab-ai-focus-a");
+  await app.waitUntil(() => testTerminalFocused("ai-focus-a"), { timeout: 5000 });
+  expect(testTerminalFocused("ai-focus-b")).toBe(false);
+  await app.press("id:tab-ai-focus-b");
+  await app.waitUntil(() => testTerminalFocused("ai-focus-b"), { timeout: 5000 });
+  expect(testTerminalFocused("ai-focus-a")).toBe(false);
+  await waitIdle(app);
 });
 
 test("dragging tabs reorders both directions and updates the context menu", async () => {
@@ -2335,6 +2374,14 @@ test("AI long conversations keep a bounded transcript window and load older page
       createdAt: base,
       updatedAt: base + 1000,
     },
+    {
+      id: "00000000-0000-4000-8000-000000000202",
+      title: "interrupted-window",
+      entries: [entries[0], ...entries.slice(1, 41).map((e) => ({ ...e, role: "assistant", content: "", streaming: true }))],
+      messages: [],
+      createdAt: base,
+      updatedAt: base,
+    },
   ];
   saveAIChats(JSON.stringify({ version: 1, sessions: { [sid]: docs } }));
 
@@ -2377,6 +2424,7 @@ test("AI long conversations keep a bounded transcript window and load older page
   expect(hasText(reopened, "50 轮 0 步")).toBe(true);
 
   // The next page reaches the earliest entries; the older button disappears.
+  await reopened.scroll("id:ai-conversation-scroll", -5000);
   await reopened.press("id:ai-load-older");
   await waitForText(reopened, "long-message-000");
   expect(hasText(reopened, "long-message-019")).toBe(true);
@@ -2418,6 +2466,19 @@ test("AI long conversations keep a bounded transcript window and load older page
   expect(saved.entries[100].content).toBe("after-window");
   expect(saved.messages).toHaveLength(102);
   expect(saved.messages[100].content).toBe("after-window");
+
+  // A page of interrupted replies must not hide navigation to the question.
+  await reopened.press("id:ai-session-btn");
+  await reopened.waitFor("id:ai-session-menu");
+  await reopened.press("text:interrupted-window");
+  await reopened.waitFor("id:ai-session-menu", { state: "gone" });
+  await waitForText(reopened, "已停止生成");
+  await reopened.scroll("id:ai-conversation-scroll", -5000);
+  await reopened.press("id:ai-load-older");
+  await waitForText(reopened, "long-message-000");
+  expect(hasText(reopened, "正在查看历史消息（第 1–1 条 / 共 41 条）")).toBe(true);
+  await reopened.press("id:ai-back-to-latest");
+  await waitForText(reopened, "已停止生成");
 });
 
 test("AI creates and writes a conversation only after its first record", async () => {

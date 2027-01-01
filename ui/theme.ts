@@ -744,8 +744,7 @@ export function shadowMenu(): any[] {
 
 /** Thin themed scrollbar configuration for the explicit Scroll views that
  *  opt in (session tree, AI conversation, SFTP file tables). Passed as the
- *  Scroll `scrollbar` prop instead of a global theme so platform-backed
- *  views such as the terminal keep their fast native indicator. */
+ *  Scroll `scrollbar` prop independently of the terminal's persistent bar. */
 export function scrollTheme(): any {
   const thumb = alpha(C.text, 0.26);
   return {

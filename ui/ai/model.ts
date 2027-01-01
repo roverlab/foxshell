@@ -626,10 +626,11 @@ export function restoreEntries(raw: unknown): AIEntry[] {
       const role = e.role === "user" ? "user" : "assistant";
       const content = String(e.content ?? "");
       const streaming = !!e.streaming;
-      if (streaming && content === "") continue;
+      // Keep a slot for interrupted replies, even before the first token.
+      // Dropping it can empty a whole page and shift the next tail write.
       const msg: AIMessageEntry = { id, kind: "message", role, content };
       if (e.error) msg.error = true;
-      if (e.stopped || streaming) msg.stopped = true;
+      if (e.stopped || streaming || (role === "assistant" && !content.trim())) msg.stopped = true;
       if (role === "assistant" && e.modelCall) msg.modelCall = true;
       out.push(msg);
     } else if (e.kind === "command") {
